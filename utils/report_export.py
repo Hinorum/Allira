@@ -26,20 +26,11 @@ import time
 from decimal import Decimal
 from typing import IO, Optional
 
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import mm
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import (Paragraph, SimpleDocTemplate, Spacer, Table,
-                                TableStyle)
+# reportlab и openpyxl тяжёлые: ~20 МБ RSS и сотни миллисекунд на старте.
+# Импортируем их внутри генераторов, чтобы бот поднимался быстрее, а платил
+# за них только тот, кто действительно выгружает PDF/XLSX.
 
 from utils.price_oracle import format_rub
-from utils.tax_calc import YearSummary, summary_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +55,9 @@ def _register_cyrillic_font() -> Optional[str]:
         ("DejaVuSans", "/Library/Fonts/DejaVuSans.ttf"),
         ("Arial", "C:/Windows/Fonts/arial.ttf"),
     ]
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
     for name, path in candidates:
         try:
             pdfmetrics.registerFont(TTFont(name, path))
@@ -75,6 +69,13 @@ def _register_cyrillic_font() -> Optional[str]:
 
 def render_pdf(summary: YearSummary, settings: dict) -> bytes:
     """Сгенерировать PDF-отчёт за год в байтах."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (Paragraph, SimpleDocTemplate, Spacer,
+                                    Table, TableStyle)
+
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
         buf,
@@ -299,6 +300,9 @@ def _short_type_label(t: str) -> str:
 
 
 def _table_style(font_name: str) -> TableStyle:
+    from reportlab.lib import colors
+    from reportlab.platypus import TableStyle
+
     return TableStyle([
         ("FONTNAME", (0, 0), (-1, -1), font_name),
         ("FONTSIZE", (0, 0), (-1, -1), 8),
@@ -318,6 +322,10 @@ def _table_style(font_name: str) -> TableStyle:
 
 def render_xlsx(summary: YearSummary, settings: dict) -> bytes:
     """Детальная XLSX-книга: 5 листов."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
     wb = Workbook()
     bold = Font(bold=True)
     header_fill = PatternFill("solid", fgColor="DDDDDD")
@@ -456,6 +464,10 @@ def render_reconciliation_xlsx(report, settings: dict) -> bytes:
 
     report — utils.reconciliation.ReconciliationReport.
     """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
     wb = Workbook()
     bold = Font(bold=True)
     header_fill = PatternFill("solid", fgColor="DDDDDD")

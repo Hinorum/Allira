@@ -11,12 +11,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from telegram.constants import ChatAction
 
-# PDF читаем через pypdf; если импорт не удался — файлы просто уйдут
-# в метаданных, бот из-за этого не падает.
-try:
-    from pypdf import PdfReader
-except ImportError:  # pragma: no cover
-    PdfReader = None
+# pypdf нужен только для чтения присланных PDF и импортируется лениво:
+# на старте бота это ~100 мс и лишняя память для всех, кто PDF не шлёт.
 
 from utils.ai_responses import (get_llm_response, decide_speaker,
                                 is_service_error, persona_service_error,
@@ -368,7 +364,9 @@ def _decode_text(data: bytes) -> str:
 
 
 def _pdf_text(data: bytes) -> str:
-    if PdfReader is None:
+    try:
+        from pypdf import PdfReader
+    except ImportError:  # pragma: no cover
         return ""
     try:
         reader = PdfReader(io.BytesIO(data))

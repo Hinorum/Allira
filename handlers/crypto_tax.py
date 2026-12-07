@@ -34,8 +34,6 @@ from utils.crypto_db import (add_tax_expense, delete_tax_expense,
 from utils.permissions import owner_id as _owner_id
 from utils.permissions import require_owner as _is_owner_chat
 from utils.price_oracle import format_rub
-from utils.report_export import (render_disposal_csv, render_income_csv,
-                                 render_pdf, render_xlsx)
 from utils.tax_calc import cache_report, compute_year_report
 
 logger = logging.getLogger(__name__)
@@ -532,6 +530,9 @@ async def tax_export_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     chat_id = query.message.chat_id
 
     try:
+        from utils.report_export import (render_disposal_csv,
+                                         render_income_csv, render_pdf,
+                                         render_xlsx)
         # Рендер PDF/XLSX — синхронная и небыстрая работа (openpyxl/reportlab).
         # Выполняем в потоке, чтобы бот не переставал отвечать на другие
         # апдейты, пока формируется отчёт.
@@ -594,6 +595,8 @@ async def tax_pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Готовлю PDF за {year}…")
     summary = await compute_year_report(owner, year)
     settings = get_tax_settings(owner)
+    from utils.report_export import render_pdf
+
     payload = await asyncio.to_thread(render_pdf, summary, settings)
     await update.message.reply_document(
         document=InputFile(io.BytesIO(payload),
@@ -613,6 +616,8 @@ async def tax_xlsx_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Готовлю XLSX за {year}…")
     summary = await compute_year_report(owner, year)
     settings = get_tax_settings(owner)
+    from utils.report_export import render_xlsx
+
     payload = await asyncio.to_thread(render_xlsx, summary, settings)
     await update.message.reply_document(
         document=InputFile(io.BytesIO(payload),
@@ -640,11 +645,15 @@ async def tax_csv_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner = _owner_id(context)
     summary = await compute_year_report(owner, year)
     if kind in ("income", "доход", "доходы"):
+        from utils.report_export import render_income_csv
+
         payload = await asyncio.to_thread(render_income_csv, summary)
         file = InputFile(io.BytesIO(payload),
                          filename=f"income_{year}.csv")
         cap = f"Доходы за {year} ({len(summary.income_events)} строк)."
     elif kind in ("disposal", "sale", "продажа", "реализация"):
+        from utils.report_export import render_disposal_csv
+
         payload = await asyncio.to_thread(render_disposal_csv, summary)
         file = InputFile(io.BytesIO(payload),
                          filename=f"disposal_{year}.csv")

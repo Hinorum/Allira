@@ -26,7 +26,6 @@ from utils.permissions import owner_id as _owner_id
 from utils.permissions import require_owner as _is_owner_chat
 from utils.price_oracle import format_rub
 from utils.reconciliation import ReconciliationReport, reconcile
-from utils.report_export import render_reconciliation_xlsx
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +109,8 @@ async def reconcile_xlsx_command(update: Update, context: ContextTypes.DEFAULT_T
     config = context.bot_data.get("BOT_CONFIG")
     report = await reconcile(owner, year, config=config, with_actual=True)
     settings = get_tax_settings(owner)
+    from utils.report_export import render_reconciliation_xlsx
+
     payload = await asyncio.to_thread(render_reconciliation_xlsx, report, settings)
     await update.message.reply_document(
         document=InputFile(io.BytesIO(payload),
