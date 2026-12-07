@@ -134,6 +134,136 @@ async def get_coingecko_price(
     return float(rate)
 
 
+# ---------------------------------------------------- биржевой fallback
+#
+# Бесплатный CoinGecko отдаёт исторические цены только за последние
+# 365 дней: для отчёта за прошлый налоговый год он возвращает 401, и
+# сделка молча уходила в skipped. Публичные дневные свечи Binance/Bybit
+# не требуют ключей и хранят историю глубже, поэтому для старых дат
+# берём их. Свечи UTC-выровнены, цена — open на 00:00 UTC, как отдаёт
+# CoinGecko /history.
+_COINGECKO_HISTORY_DAYS = 360
+BINANCE_API = "https://api.binance.com"
+BYBIT_API = "https://api.bybit.com"
+
+
+def _day_bounds_ms(date_iso: str) -> Optional[tuple[int, int]]:
+    """Начало и конец UTC-суток в миллисекундах."""
+    try:
+        day = datetime.strptime(date_iso, "%Y-%m-%d").replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    start = int(day.timestamp() * 1000)
+    return start, start + 86400 * 1000
+
+
+async def _kline_json(url: str, params: dict) -> Optional[dict]:
+    """GET публичной свечной API. Ошибки не роняют отчёт."""
+    client = await get_client()
+    try:
+        response = await client.get(url, params=params, timeout=20.0)
+    except Exception as e:
+        logger.info(f"price fallback {url}: {e}")
+        return None
+    if response.status_code != 200:
+        logger.info(f"price fallback {url}: {response.status_code}")
+        return None
+    try:
+        return response.json()
+    except Exception:
+        return None
+
+
+async def _binance_usd_price(symbol: str, date_iso: str) -> Optional[float]:
+    """Цена open на 00:00 UTC из дневной свечи Binance spot."""
+    bounds = _day_bounds_ms(date_iso)
+    if not bounds:
+        return None
+    start, end = bounds
+    data = await _kline_json(
+        f"{BINANCE_API}/api/v3/klines",
+        {
+            "symbol": f"{symbol.upper()}USDT",
+            "interval": "1d",
+            "startTime": start,
+            "endTime": end - 1,
+            "limit": 1,
+        },
+    )
+    if not isinstance(data, list) or not data:
+        return None
+    row = data[0]
+    if not isinstance(row, (list, tuple)) or len(row) < 2:
+        return None
+    try:
+        return float(row[1])
+    except (TypeError, ValueError):
+        return None
+
+
+async def _bybit_usd_price(symbol: str, date_iso: str,
+                           category: str) -> Optional[float]:
+    """Цена open на 00:00 UTC из дневной свечи Bybit spot/linear."""
+    bounds = _day_bounds_ms(date_iso)
+    if not bounds:
+        return None
+    start, end = bounds
+    data = await _kline_json(
+        f"{BYBIT_API}/v5/market/kline",
+        {
+            "category": category,
+            "symbol": f"{symbol.upper()}USDT",
+            "interval": "D",
+            "start": start,
+            "end": end - 1,
+            "limit": 2,
+        },
+    )
+    if not isinstance(data, dict) or str(data.get("retCode")) != "0":
+        return None
+    rows = ((data.get("result") or {}).get("list") or [])
+    for row in rows:
+        try:
+            row_ts = int(row[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if start <= row_ts < end:
+            try:
+                return float(row[1])
+            except (TypeError, ValueError, IndexError):
+                return None
+    return None
+
+
+async def _exchange_usd_price(symbol: str,
+                              date_iso: str) -> Optional[float]:
+    """USD-цена из публичных свечей: Binance → Bybit spot → Bybit linear.
+
+    Bybit linear — запасной вариант для активов, которых нет в spot
+    (например, TON). Фьючерсная цена может отличаться от спота на
+    доли процента, для налоговой оценки это допустимо.
+    """
+    cache_key = f"{symbol.upper()}@USD"
+    cached = _read_rate_cache(date_iso, cache_key, "USD")
+    if cached is not None:
+        return cached
+
+    attempts = (
+        ("binance", lambda: _binance_usd_price(symbol, date_iso)),
+        ("bybit-spot", lambda: _bybit_usd_price(symbol, date_iso, "spot")),
+        ("bybit-linear", lambda: _bybit_usd_price(symbol, date_iso, "linear")),
+    )
+    # Выполняем последовательно: обычно хватает первого источника, а
+    # параллельные запросы только зря дёргают лимиты.
+    for source, fetch in attempts:
+        price = await fetch()
+        if price is not None:
+            _write_rate_cache(date_iso, cache_key, "USD", price, source)
+            return price
+    return None
+
+
 async def get_asset_price_rub(symbol: str, ts: int) -> Optional[float]:
     """Цена 1 единицы актива в RUB на дату ts (секунды).
 
@@ -142,21 +272,32 @@ async def get_asset_price_rub(symbol: str, ts: int) -> Optional[float]:
       2. Берём историческую цену в USD на дату ts.
       3. Умножаем на курс ЦБ USD→RUB за тот же день.
       Если USD-пары нет (Tether, RU4 / кегль) — возвращаем напрямую RUB.
+
+    Для дат старше бесплатного окна CoinGecko сразу идём в публичные
+    свечи Binance/Bybit: иначе отчёт за прошлый год оставался пустым.
     """
     date_iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
     cg_id, _decimals = await _resolve_coingecko(symbol)
-    if not cg_id:
-        # Символ не знаем — считаем как 0 (для ФНС это «без рыночной котировки»).
-        logger.info(f"get_asset_price_rub: неизвестный актив {symbol!r}")
-        return None
 
     # Стаблкоины: исторического колебания к RUB нет, берём 1 USD → курс ЦБ.
     stable_like = {"USDT", "USDC", "DAI", "BUSD", "TUSD", "EURT", "PYUSD"}
     if symbol.upper() in stable_like:
         return await get_usd_rub_rate(date_iso)
 
-    usd_price = await get_coingecko_price(cg_id, date_iso, "usd")
+    usd_price: Optional[float] = None
+    old_date = (time.time() - int(ts)) > _COINGECKO_HISTORY_DAYS * 86400
+    if cg_id and not old_date:
+        usd_price = await get_coingecko_price(cg_id, date_iso, "usd")
     if usd_price is None:
+        usd_price = await _exchange_usd_price(symbol.upper(), date_iso)
+    if usd_price is None and cg_id and old_date:
+        # Последняя попытка: вдруг у пользователя появился платный ключ
+        # или CoinGecko расширил бесплатное окно.
+        usd_price = await get_coingecko_price(cg_id, date_iso, "usd")
+    if usd_price is None:
+        logger.info(
+            f"get_asset_price_rub: нет цены {symbol!r} на {date_iso} "
+            f"(CoinGecko и биржи не ответили)")
         return None
     usd_rub = await get_usd_rub_rate(date_iso)
     if usd_rub is None:
