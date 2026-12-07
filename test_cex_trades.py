@@ -318,12 +318,14 @@ async def main() -> int:
         rows = conn.execute(
             "SELECT external_id, fiat_value_rub, cost_basis_rub, note "
             "FROM crypto_transactions WHERE owner_id = ? "
-            "AND external_id IN (?, ?) ORDER BY external_id",
-            (owner, "bybit:fee-buy-1", "bybit:fee-sell-1"),
+            "AND external_id IN (?, ?, ?) ORDER BY external_id",
+            (owner, "bybit:fee-buy-1", "bybit:fee-sell-1",
+             "bybit:fee-sell-1:quote"),
         ).fetchall()
     by_id = {r["external_id"]: r for r in rows}
     buy_db = by_id.get("bybit:fee-buy-1")
     sell_db = by_id.get("bybit:fee-sell-1")
+    quote_db = by_id.get("bybit:fee-sell-1:quote")
     expected_cost = Decimal("2000800.00")
     expected_fiat = Decimal("2398000.00")
     check(buy_db is not None
@@ -334,10 +336,41 @@ async def main() -> int:
           and Decimal(sell_db["fiat_value_rub"]) == expected_fiat,
           "комиссия продажи вычтена из выручки",
           str(dict(sell_db)) if sell_db else "нет")
+    check(quote_db is not None
+          and Decimal(quote_db["cost_basis_rub"]) == expected_fiat,
+          "у quote-ноги продажи себестоимость = выручке",
+          str(dict(quote_db)) if quote_db else "нет")
     check(buy_db is not None and "комиссия 10 USDT" in buy_db["note"],
           "комиссия покупки в примечании", str(dict(buy_db)))
     check(sell_db is not None and "комиссия 0.0005 BTC" in sell_db["note"],
           "комиссия продажи в примечании", str(dict(sell_db)))
+
+    # Продаём полученный USDT по той же рублёвой цене: если у quote-ноги
+    # нет себестоимости, вся сумма снова попадёт в базу. С фиксом прибыль
+    # по USDT нулевая, а налог считается только с продажи BTC.
+    from utils.crypto_db import add_transaction
+    from utils.tax_calc import compute_year_report
+    from utils.tax_period import MOSCOW_TZ
+    from datetime import datetime
+
+    add_transaction(
+        owner_id=owner, ts=sell_ts + 60, asset_symbol="USDT",
+        tx_type=TxType.SELL, amount="30000",
+        fiat_value_rub="2398000", source="bybit",
+        external_id="bybit:fee-usdt-sell-1",
+    )
+    report = await compute_year_report(
+        owner, datetime.fromtimestamp(sell_ts, tz=MOSCOW_TZ).year)
+    usdt_gain = sum(
+        (e.gain_rub for e in report.disposal_events
+         if e.asset_symbol == "USDT"), Decimal(0))
+    check(usdt_gain == 0, "продажа quote-валюты не даёт повторной прибыли",
+          str(usdt_gain))
+    check(report.realized_gain_rub == Decimal("397200.00"),
+          "в базе только прибыль по BTC (2 398 000 − 2 000 800)",
+          str(report.realized_gain_rub))
+    check(report.ndfl_total == Decimal("51636.00"),
+          "НДФЛ 13% с 397 200", str(report.ndfl_total))
 
     print()
     if FAILURES:

@@ -420,16 +420,22 @@ async def persist_cex_rows(owner_id: int, rows: list,
             )
             saved += 1
 
-            # Парная проводка quote-валюты (дебет-кредит).
+            # Парная проводка quote-валюты (дебет-кредит). При продаже
+            # полученная quote-валюта — новый лот: его себестоимость равна
+            # рублёвой выручке сделки. Без неё последующая продажа USDT
+            # считалась бы с нулевой себестоимостью, и налог брался бы
+            # дважды с одной и той же суммы.
             if quote_asset and quote_amount and float(quote_amount) > 0:
                 leg_type = (TxType.TRADE_OUT if row.tx_type == TxType.BUY
                             else TxType.TRADE_IN)
+                leg_cost = fiat if leg_type == TxType.TRADE_IN else None
                 add_transaction(
                     owner_id=owner_id,
                     ts=row.ts,
                     asset_symbol=quote_asset,
                     tx_type=leg_type,
                     amount=quote_amount,
+                    cost_basis_rub=leg_cost or None,
                     note=f"{row.note} [парная проводка quote: {quote_asset}]",
                     source=source,
                     external_id=f"{row.external_id}:quote",
