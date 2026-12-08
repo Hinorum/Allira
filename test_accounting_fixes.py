@@ -123,6 +123,46 @@ async def main() -> int:
     check(all(r["source"] == "bybit" for r in tx_rows),
           "источник строки уважается", str({r["source"] for r in tx_rows}))
 
+    # ------------------------- 2b. Миграция старых quote-ног
+    print("2b. Миграция восстанавливает себестоимость quote-ноги")
+    legacy_owner = OWNER + 100
+    legacy_ts = 1737000000
+    add_transaction(
+        owner_id=legacy_owner, ts=legacy_ts, asset_symbol="BTC",
+        tx_type=TxType.SELL, amount="0.5", fiat_value_rub="3600000",
+        source="bybit", external_id="bybit:legacy-sell",
+    )
+    add_transaction(
+        owner_id=legacy_owner, ts=legacy_ts, asset_symbol="USDT",
+        tx_type=TxType.TRADE_IN, amount="40000",
+        source="bybit", external_id="bybit:legacy-sell:quote",
+    )
+    with db.get_db() as conn:
+        conn.execute(
+            "INSERT INTO tax_reports (owner_id, year, cost_basis, payload) "
+            "VALUES (?, 2025, 'fifo', '{}')",
+            (legacy_owner,),
+        )
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE name = ?",
+            ("backfill_quote_leg_cost",),
+        )
+    db.init_db()
+    with db.get_db() as conn:
+        row = conn.execute(
+            "SELECT cost_basis_rub FROM crypto_transactions "
+            "WHERE owner_id = ? AND external_id = ?",
+            (legacy_owner, "bybit:legacy-sell:quote"),
+        ).fetchone()
+        cached = conn.execute(
+            "SELECT COUNT(*) AS c FROM tax_reports WHERE owner_id = ?",
+            (legacy_owner,),
+        ).fetchone()["c"]
+    check(row is not None and row["cost_basis_rub"] == "3600000",
+          "quote-нога получила выручку продажи",
+          str(dict(row)) if row else "нет")
+    check(cached == 0, "устаревший кэш отчёта сброшен", str(cached))
+
     # ------------------------------------------ 3. Дедуп по владельцу
     print("3. Дедупликация не склеивает владельцев")
     other_owner = OWNER + 1

@@ -464,6 +464,54 @@ def init_db():
             )
             _mark_migration(conn, "backfill_rent_wallet")
 
+        # Старые quote-ноги продаж писались без себестоимости. Из-за этого
+        # последующая продажа полученного USDT облагалась второй раз.
+        # Чиним уже накопленные данные один раз: себестоимость quote-ноги
+        # равна рублёвой выручке парной продажи. Кэш отчётов сбрасываем —
+        # в нём лежат цифры, посчитанные по старым данным.
+        if "external_id" in tx_cols and not _migration_done(
+            conn, "backfill_quote_leg_cost"
+        ):
+            fixed = conn.execute(
+                """
+                UPDATE crypto_transactions
+                SET cost_basis_rub = (
+                    SELECT b.fiat_value_rub
+                    FROM crypto_transactions b
+                    WHERE b.owner_id = crypto_transactions.owner_id
+                      AND b.external_id = substr(
+                          crypto_transactions.external_id, 1,
+                          length(crypto_transactions.external_id) - 6
+                      )
+                      AND b.tx_type = 'sell'
+                      AND b.fiat_value_rub IS NOT NULL
+                      AND b.fiat_value_rub <> ''
+                )
+                WHERE tx_type = 'trade_in'
+                  AND external_id LIKE '%:quote'
+                  AND (cost_basis_rub IS NULL OR cost_basis_rub = '')
+                  AND EXISTS (
+                      SELECT 1
+                      FROM crypto_transactions b
+                      WHERE b.owner_id = crypto_transactions.owner_id
+                        AND b.external_id = substr(
+                            crypto_transactions.external_id, 1,
+                            length(crypto_transactions.external_id) - 6
+                        )
+                        AND b.tx_type = 'sell'
+                        AND b.fiat_value_rub IS NOT NULL
+                        AND b.fiat_value_rub <> ''
+                  )
+                """
+            )
+            if fixed.rowcount:
+                conn.execute("DELETE FROM tax_reports")
+            _mark_migration(conn, "backfill_quote_leg_cost")
+            logger.info(
+                "Миграция: себестоимость quote-ног восстановлена "
+                f"у {max(fixed.rowcount, 0)} операций"
+            )
+
     logger.info("База данных инициализирована")
 
 
