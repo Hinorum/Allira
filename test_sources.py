@@ -21,6 +21,7 @@ import os
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 TEST_DB = tempfile.mktemp(suffix=".db")
@@ -115,8 +116,8 @@ async def main() -> int:
     db.init_db()
 
     from utils.sources import (
-        AWAIT_WALLETS_KEY, add_wallets_from_text, parse_wallet_lines,
-        sources_snapshot,
+        AWAIT_WALLETS_KEY, _coverage_date, add_wallets_from_text,
+        parse_wallet_lines, sources_snapshot,
     )
     from utils.crypto_db import (TxType, add_transaction, add_wallet,
                                  list_wallets)
@@ -206,6 +207,19 @@ async def main() -> int:
     check(any("ждут проверки" in m for m in snap.missing),
           "подсказка про проверку", str(snap.missing))
 
+    # 00:30 01.01.2025 МСК = 21:30 31.12.2024 UTC. Если считать год по
+    # локальной зоне сервера (UTC), операция выпадет из отчётного года.
+    edge_owner = 3002
+    edge_ts = int(datetime(2024, 12, 31, 21, 30,
+                           tzinfo=timezone.utc).timestamp())
+    add_transaction(edge_owner, edge_ts, "TON", TxType.AIRDROP, "1",
+                    fiat_value_rub="100", source="manual")
+    edge_snap = sources_snapshot(
+        edge_owner, make_cfg(crypto_owner_id=edge_owner), year=2025)
+    check(edge_snap.ops_year == 1,
+          "операция 00:30 МСК 1 января учтена в новом году",
+          str(edge_snap.ops_year))
+
     # Внутреннее перемещение не должно попадать в «спорные».
     add_transaction(owner, ts_2025, "TON", TxType.TRANSFER_OUT, "1",
                     source="chain", wallet_id=wallet.id, is_internal=True)
@@ -227,6 +241,14 @@ async def main() -> int:
     set_cex_coverage("bybit", early_ms)
     check(get_cex_coverage("bybit") == early_ms, "покрытие записано",
           str(get_cex_coverage("bybit")))
+
+    # 29.02.2024 22:00 UTC — это уже 01.03.2024 01:00 МСК. Дата покрытия
+    # должна показывать день по Москве, а не по зоне сервера.
+    edge_coverage_ms = int(datetime(2024, 2, 29, 22, 0,
+                                    tzinfo=timezone.utc).timestamp() * 1000)
+    check(_coverage_date(edge_coverage_ms) == "01.03.2024",
+          "дата покрытия форматируется по МСК",
+          _coverage_date(edge_coverage_ms))
 
     later_ms = int(time.mktime(time.strptime("2025-06-01 00:00:00",
                                              "%Y-%m-%d %H:%M:%S"))) * 1000

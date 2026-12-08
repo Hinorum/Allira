@@ -22,7 +22,6 @@ utils/web_panel.py; логика общая, здесь только ренде�
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -33,6 +32,7 @@ from utils.log_buffer import recent_logs
 from utils.permissions import owner_id as _owner_id
 from utils.permissions import require_owner as _is_owner_chat
 from utils.price_oracle import format_rub
+from utils.tax_period import current_tax_year
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +196,7 @@ def _format_logs() -> str:
 
 
 def _format_reconcile(data: dict) -> str:
-    year = data.get("year", datetime.now().year)
+    year = data.get("year", current_tax_year())
     ok = data.get("ok")
     issues = data.get("issues") or []
     status = ("✅ Сверка пройдена" if ok
@@ -354,7 +354,7 @@ async def admin_menu_callback(update: Update,
         return
 
     if action == "reconcile":
-        year = datetime.now().year
+        year = current_tax_year()
         await query.edit_message_text(f"⚖️ Сверяю дебет-кредит за {year}…")
         try:
             data = await bot_admin.manual_reconcile(config, owner_id, year)

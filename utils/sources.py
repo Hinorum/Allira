@@ -25,6 +25,12 @@ from utils.crypto_db import (
     normalize_address,
 )
 from utils.database import get_db
+from utils.tax_period import (
+    MOSCOW_TZ,
+    current_tax_year,
+    moscow_year_end,
+    moscow_year_start,
+)
 
 # Флаг в context.user_data: бот ждёт сообщение со списком адресов.
 AWAIT_WALLETS_KEY = "await_wallets"
@@ -57,8 +63,10 @@ class BulkWalletResult:
 
 
 def _coverage_date(ts_ms: int) -> str:
-    """Дата начала покрытия для человека: 12.03.2024."""
-    return datetime.fromtimestamp(int(ts_ms) / 1000).strftime("%d.%m.%Y")
+    """Дата начала покрытия для человека: 12.03.2024 (по МСК)."""
+    return datetime.fromtimestamp(
+        int(ts_ms) / 1000, MOSCOW_TZ
+    ).strftime("%d.%m.%Y")
 
 
 @dataclass
@@ -113,7 +121,7 @@ class SourcesSnapshot:
         года старше этого окна, честнее сказать об этом сразу: иначе
         отчёт выглядит полным, хотя часть сделок в нём отсутствует.
         """
-        start_ms = int(datetime(self.year, 1, 1).timestamp() * 1000)
+        start_ms = moscow_year_start(self.year) * 1000
         out: list[str] = []
         for name, since_ms in self.coverage:
             if not since_ms:
@@ -250,9 +258,9 @@ def sources_snapshot(owner_id: int, cfg, year: int | None = None) -> SourcesSnap
     """Собрать состояние источников за год — без сетевых вызовов."""
     from utils.cex_api import get_cex_coverage
 
-    year = int(year or datetime.now().year)
-    start = int(datetime(year, 1, 1).timestamp())
-    end = int(datetime(year + 1, 1, 1).timestamp())
+    year = int(year or current_tax_year())
+    start = moscow_year_start(year)
+    end = moscow_year_end(year)
 
     with get_db() as conn:
         ops = conn.execute(

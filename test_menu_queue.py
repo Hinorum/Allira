@@ -271,6 +271,20 @@ async def main() -> int:
     check(names.index("balance") < names.index("marketapptop"),
           "часто используемое выше редкого", str(names[:8]))
     check(len(names) <= 100, "команд не больше лимита Telegram", str(len(names)))
+
+    # Дубли не показываем в меню «/»: /pnl уже внутри /tax, /tax_setup_status —
+    # это /tax_setup без аргументов, а PDF/XLSX/CSV — кнопки в сводке.
+    for alias in ("pnl", "tax_setup_status", "tax_pdf", "tax_xlsx",
+                  "tax_csv"):
+        check(alias not in names, f"/{alias} не дублируется в меню «/»",
+              str(names))
+
+    from handlers import crypto_tax
+
+    check(sc.commands().get("pnl") is crypto_tax.tax_command,
+          "старый /pnl ведёт в /tax")
+    check(sc.commands().get("tax_setup_status") is crypto_tax.tax_setup_command,
+          "старый /tax_setup_status ведёт в /tax_setup")
     for name, desc in main_module.BOT_COMMANDS:
         check(len(name) <= 32, f"имя команды {name} в лимите")
         check(len(desc) <= 256, f"описание команды {name} в лимите")

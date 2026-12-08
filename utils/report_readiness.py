@@ -13,11 +13,11 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 
 from utils.crypto_db import TxType
 from utils.database import get_db
+from utils.tax_period import moscow_year_end, moscow_year_start
 
 
 @dataclass
@@ -31,11 +31,8 @@ class ReportReadiness:
 
 
 def _year_bounds(year: int) -> tuple[int, int]:
-    start = int(time.mktime(time.strptime(f"{year}-01-01 00:00:00",
-                                          "%Y-%m-%d %H:%M:%S")))
-    end = int(time.mktime(time.strptime(f"{year + 1}-01-01 00:00:00",
-                                        "%Y-%m-%d %H:%M:%S")))
-    return start, end
+    """Границы налогового года по МСК — как в tax_calc и reconciliation."""
+    return moscow_year_start(year), moscow_year_end(year)
 
 
 def check_readiness(owner_id: int, year: int, summary,

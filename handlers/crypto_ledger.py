@@ -9,7 +9,6 @@
   /tx_list [year] [filter]                — последние операции
   /tx_del <id>                            — удалить операцию
   /balance                                — текущий портфель
-  /pnl [year]                             — прибыль/убыток за год
   /airdrop <asset> <amount> [date] [price_rub]
                                             — быстрый ввод аирдропа
   /rate <asset>                           — текущая цена в RUB
@@ -698,36 +697,6 @@ async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         diff = total_value - total_cost
         lines.append(f"<b>Нереализованный P&L:</b> {format_rub(diff)}")
 
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-
-# --------------------------------------------------------- /pnl
-
-
-async def pnl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """`/pnl [year]` — реализованный P&L за год."""
-    if not await _is_owner_chat(update, context):
-        return
-    args = context.args or []
-    year = int(args[0]) if args and args[0].isdigit() else datetime.now().year
-    owner = _owner_id(context)
-    from utils.tax_calc import compute_year_report, cache_report
-    summary = await compute_year_report(owner, year)
-    cache_report(owner, summary)
-    lines = [
-        f"<b>P&L за {year}:</b>\n",
-        f"Доход (аирдропы, майнинг и т.п.): <b>{format_rub(float(summary.total_income_rub))}</b>",
-        f"Себестоимость реализованных: <b>{format_rub(float(summary.total_cost_rub))}</b>",
-        f"Реализованная прибыль: <b>{format_rub(float(summary.realized_gain_rub))}</b>",
-        f"Доходов событий: {len(summary.income_events)}",
-        f"Реализаций событий: {len(summary.disposal_events)}",
-    ]
-    if summary.warnings:
-        lines.append("\n<b>Замечания:</b>")
-        for w in summary.warnings[:5]:
-            lines.append(f"• {escape_html(w[:200])}")
-        if len(summary.warnings) > 5:
-            lines.append(f"…и ещё {len(summary.warnings) - 5}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 

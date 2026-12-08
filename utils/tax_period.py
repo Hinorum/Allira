@@ -18,6 +18,16 @@ from datetime import datetime, timedelta, timezone
 MOSCOW_TZ = timezone(timedelta(hours=3))
 
 
+def current_tax_year() -> int:
+    """Текущий налоговый год по МСК.
+
+    ``datetime.now().year`` на сервере в UTC последние три часа 31 декабря
+    ещё показывает старый год, хотя по МСК уже наступил новый. Все команды
+    отчётности берут год отсюда, чтобы граница совпадала с расчётом.
+    """
+    return datetime.now(MOSCOW_TZ).year
+
+
 def moscow_year_start(year: int) -> int:
     """Unix-время 00:00:00 1 января года по МСК."""
     return int(datetime(year, 1, 1, tzinfo=MOSCOW_TZ).timestamp())

@@ -10,6 +10,8 @@
   3. Неподтверждённая операция вне отчётного года не блокирует отчёт.
   4. Нехватка лотов действительно появляется из расчёта FIFO, а не
      только из ручного списка skipped.
+  5. Границы года — по МСК: операция 00:30 1 января не выпадает из отчёта
+     на сервере, где локальная зона UTC.
 """
 
 import asyncio
@@ -17,6 +19,7 @@ import os
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 
 TEST_DB = tempfile.mktemp(suffix=".db")
 os.environ["DB_PATH"] = TEST_DB
@@ -159,6 +162,26 @@ async def main() -> int:
     check(not ready.ready, "отчёт неготов", str(ready.blockers))
     check(any("Не хватило лотов" in b for b in ready.blockers),
           "причина названа", str(ready.blockers))
+
+    # ------------------------- 4. границы года считаются по МСК
+    print("4. Границы года и проверка данных — по МСК")
+    from utils.report_readiness import _year_bounds
+    from utils.tax_period import moscow_year_end, moscow_year_start
+
+    check(_year_bounds(2025) == (moscow_year_start(2025),
+                                 moscow_year_end(2025)),
+          "проверка готовности использует те же границы, что расчёт")
+
+    # 00:30 01.01.2025 МСК — это 21:30 31.12.2024 UTC. В локальной зоне
+    # UTC такая покупка выпала бы из отчётного года и не стала бы блокером.
+    owner3 = 8103
+    edge_ts = int(datetime(2024, 12, 31, 21, 30,
+                           tzinfo=timezone.utc).timestamp())
+    add_transaction(owner3, edge_ts, "TON", TxType.BUY, "1", source="manual")
+    ready = check_readiness(owner3, 2025, YearSummary(year=2025),
+                            full_snapshot())
+    check(any("без рублёвой оценки" in b for b in ready.blockers),
+          "операция 00:30 МСК 1 января уже в новом году", str(ready.blockers))
 
     print()
     if FAILURES:

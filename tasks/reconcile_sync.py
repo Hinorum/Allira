@@ -15,6 +15,7 @@ from datetime import datetime, time as dt_time
 from telegram.ext import Application
 
 from utils.reconciliation import reconcile
+from utils.tax_period import current_tax_year
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ async def _reconcile_job(context) -> None:
     owner_id = int(context.job.data.get("owner_id") or 0)
     if not owner_id:
         return
-    year = datetime.now().year
+    year = current_tax_year()
     config = context.bot_data.get("BOT_CONFIG")
     try:
         report = await reconcile(owner_id, year, config=config,

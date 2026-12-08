@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-from datetime import datetime
 
 from telegram import InputFile, Update
 from telegram.ext import ContextTypes
@@ -26,6 +25,7 @@ from utils.permissions import owner_id as _owner_id
 from utils.permissions import require_owner as _is_owner_chat
 from utils.price_oracle import format_rub
 from utils.reconciliation import ReconciliationReport, reconcile
+from utils.tax_period import current_tax_year
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 def _parse_year(args) -> int:
     if args and args[0].isdigit():
         return int(args[0])
-    return datetime.now().year
+    return current_tax_year()
 
 
 def _format_report(report: ReconciliationReport) -> str:

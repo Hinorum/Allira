@@ -96,15 +96,12 @@ HELP_TEXT = (
     "    /tx_list [год] [asset] [type] — история операций с фильтрами\n"
     "    /tx_del <id> — удалить операцию (например, ошибочную)\n"
     "    /balance — портфель по рыночной цене + нереализованный P&L\n"
-    "    /pnl [год] — реализованный P&L за год\n"
     "    /rate <asset> — текущий курс актива в RUB\n"
     "    /import — реплай на CSV-файл выписки биржи (Bybit/OKX/внутр.)\n"
+    "    /tax [год] — сводка 3-НДФЛ, реализованный P&L и кнопки\n"
+    "        PDF/XLSX/CSV/сверки\n"
     "    /tax_setup ИНН=<инн> ИМЯ=<фио> СТАТУС=<resident|miner|nonresident>\n"
-    "    /tax [год] — сводка + кнопки PDF/XLSX/CSV\n"
-    "    /tax_pdf [год] — PDF-отчёт 3-НДФЛ\n"
-    "    /tax_xlsx [год] — детальная XLSX-книга\n"
-    "    /tax_csv income [год] — CSV доходов\n"
-    "    /tax_csv disposal [год] — CSV реализаций\n\n"
+    "        без аргументов — показать текущие настройки\n\n"
     "Что считаем по нормам РФ:\n"
     "    * цифровая валюта = имущество (ст. 38 НК РФ), НДС не облагается\n"
     "    * доход = сумма продаж + стоимость аирдропов/майнинга/стейкинга на\n"
@@ -129,7 +126,7 @@ MENU_SECTIONS: dict[str, dict] = {
             "💼 <b>Портфель</b>\n\n"
             "Что у тебя на балансе, во сколько обошлось и сколько заработано.\n\n"
             "<code>/balance</code> — портфель по рыночной цене и нереализованный P&L\n"
-            "<code>/pnl [год]</code> — реализованная прибыль/убыток за год\n"
+            "<code>/tax [год]</code> — реализованная прибыль и налог за год\n"
             "<code>/rate BTC</code> — текущий курс актива в рублях\n"
             "<code>/wallet_list</code> — кошельки и остатки по ним\n\n"
             "Совет: начни с <code>/wallet_list</code> — он покажет, что вообще "
@@ -137,7 +134,7 @@ MENU_SECTIONS: dict[str, dict] = {
         ),
         "buttons": [
             ("💰 Портфель", "balance"),
-            ("📈 Прибыль за год", "pnl"),
+            ("📈 Прибыль и налог", "tax"),
             ("👛 Мои кошельки", "wallet_list"),
         ],
     },
@@ -178,11 +175,11 @@ MENU_SECTIONS: dict[str, dict] = {
         "text": (
             "📊 <b>Отчётность</b>\n\n"
             "Сводка 3-НДФЛ и выгрузки для подачи в ФНС.\n\n"
-            "<code>/tax [год]</code> — сводка: доходы, расходы, налог\n"
-            "<code>/tax_pdf [год]</code> — PDF-отчёт\n"
-            "<code>/tax_xlsx [год]</code> — детальная XLSX-книга\n"
-            "<code>/tax_csv income|disposal [год]</code> — CSV выгрузки\n"
-            "<code>/tax_setup_status</code> — что сейчас настроено\n\n"
+            "<code>/tax [год]</code> — доходы, расходы, налог и кнопки\n"
+            "PDF/XLSX/CSV/сверки — всё в одной сводке, отдельные команды\n"
+            "помнить не нужно.\n"
+            "<code>/tax_setup</code> — ИНН, ФИО и статус; без аргументов\n"
+            "показывает текущие настройки.\n\n"
             "Если ИНН и ФИО не заполнены, бот сам предложит заполнить их — "
             "прямо в сводке, без отдельной команды.\n\n"
             "Сроки: отчёт за 2025 подаётся до 30 апреля 2026, налог — до "
@@ -192,9 +189,8 @@ MENU_SECTIONS: dict[str, dict] = {
         ),
         "buttons": [
             ("📊 Сводка за год", "tax"),
-            ("📄 PDF для ФНС", "tax_pdf"),
             ("🧾 Расходы (ст. 221)", "tax_cost"),
-            ("⚙️ Настройки", "tax_setup_status"),
+            ("⚙️ Настройки", "tax_setup"),
         ],
     },
     "gifts": {
@@ -470,7 +466,8 @@ def _build_commands() -> dict:
 
     return {
         "balance": crypto_ledger.balance_command,
-        "pnl": crypto_ledger.pnl_command,
+        # Старые кнопки «Прибыль за год» ведут в общую сводку /tax.
+        "pnl": crypto_tax.tax_command,
         "wallet_list": crypto_ledger.wallet_list_command,
         "tx_list": crypto_ledger.tx_list_command,
         "addtx": crypto_ledger.addtx_command,
@@ -478,9 +475,10 @@ def _build_commands() -> dict:
         "autoimport": auto_import.auto_import_command,
         "market": _market_command,
         "tax": crypto_tax.tax_command,
+        "tax_setup": crypto_tax.tax_setup_command,
         "tax_cost": crypto_tax.tax_cost_command,
         "tax_pdf": crypto_tax.tax_pdf_command,
-        "tax_setup_status": crypto_tax.tax_setup_status_command,
+        "tax_setup_status": crypto_tax.tax_setup_command,
         "marketapptop": wallet_command.marketapptop_command,
         "marketappgifts": wallet_command.marketappgifts_command,
         "marketapprent": wallet_command.marketapprent_command,

@@ -74,10 +74,10 @@ from handlers.crypto_ledger import (
     wallet_add_command, wallet_list_command, wallet_del_command,
     addtx_command, airdrop_command,
     tx_list_command, tx_del_command, tx_action_callback,
-    balance_command, pnl_command, rate_command, import_command,
+    balance_command, rate_command, import_command,
 )
 from handlers.crypto_tax import (
-    tax_setup_command, tax_setup_status_command,
+    tax_setup_command,
     tax_command, tax_export_callback,
     tax_pdf_command, tax_xlsx_command, tax_csv_command,
     tax_setup_callback, tax_setup_text_handler,
@@ -242,7 +242,6 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("clear", "Забыть контекст разговора"),
     # Портфель и деньги
     ("balance", "Портфель: что есть и сколько заработано"),
-    ("pnl", "Прибыль/убыток за год"),
     ("rate", "Текущий курс актива в RUB"),
     ("wallet_list", "Мои кошельки и остатки"),
     ("wallet_add", "Добавить кошелёк"),
@@ -254,13 +253,10 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("airdrop", "Быстрый ввод аирдропа"),
     ("tx_del", "Удалить операцию"),
     ("import", "Импорт CSV (реплай на файл)"),
-    # Отчётность
-    ("tax", "Сводка 3-НДФЛ за год"),
-    ("tax_pdf", "PDF-отчёт для ФНС"),
-    ("tax_xlsx", "Детальная XLSX"),
-    ("tax_csv", "CSV доходов/реализаций"),
-    ("tax_setup", "Настроить ИНН/ФИО/статус"),
-    ("tax_setup_status", "Текущие настройки ФНС"),
+    # Отчётность. Выгрузки PDF/XLSX/CSV и сверка — кнопками в /tax,
+    # отдельные команды остались только псевдонимами для старых сообщений.
+    ("tax", "Сводка 3-НДФЛ: расчёт, P&L и выгрузки"),
+    ("tax_setup", "Настроить ИНН/ФИО/статус (без аргументов — показать)"),
     ("tax_cost", "Расходы по ст. 221 НК"),
     ("tax_cost_del", "Удалить расход"),
     # Аренда подарков
@@ -703,12 +699,15 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("tx_list", tx_list_command))
     application.add_handler(CommandHandler("tx_del", tx_del_command))
     application.add_handler(CommandHandler("balance", balance_command))
-    application.add_handler(CommandHandler("pnl", pnl_command))
+    # Старые псевдонимы: /pnl сводится к /tax, /tax_setup_status — к
+    # /tax_setup без аргументов. Оставлены, чтобы не ломать закреплённые
+    # сообщения и привычку, но в меню «/» их больше нет.
+    application.add_handler(CommandHandler("pnl", tax_command))
     application.add_handler(CommandHandler("rate", rate_command))
     application.add_handler(CommandHandler("import", import_command))
     application.add_handler(CommandHandler("tax", tax_command))
     application.add_handler(CommandHandler("tax_setup", tax_setup_command))
-    application.add_handler(CommandHandler("tax_setup_status", tax_setup_status_command))
+    application.add_handler(CommandHandler("tax_setup_status", tax_setup_command))
     application.add_handler(CommandHandler("tax_cost", tax_cost_command))
     application.add_handler(CommandHandler("tax_cost_del", tax_cost_del_command))
     application.add_handler(CommandHandler("tax_pdf", tax_pdf_command))

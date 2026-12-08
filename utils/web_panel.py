@@ -31,10 +31,10 @@ import hmac
 import threading
 import time
 import urllib.parse
-from datetime import datetime
 
 from utils import bot_admin
 from utils.log_buffer import recent_logs
+from utils.tax_period import current_tax_year
 
 logger = logging.getLogger(__name__)
 
@@ -209,7 +209,7 @@ def handle_post(handler) -> bool:
             data = bot_admin.run_async(
                 bot_admin.manual_jetton_sync(_config, _owner_id()), timeout=240)
         elif api == "reconcile":
-            year = int(body.get("year") or datetime.now().year)
+            year = int(body.get("year") or current_tax_year())
             data = bot_admin.run_async(
                 bot_admin.manual_reconcile(_config, _owner_id(), year),
                 timeout=300)
