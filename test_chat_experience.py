@@ -118,12 +118,14 @@ async def main() -> int:
           str(missing))
 
     # --- 6. Живые данные рынка в промпте.
-    from utils.market import MARKET_FACTS_RULES
+    from utils.market import MARKET_FACTS_RULES, MARKET_FACTS_UNAVAILABLE
 
     check("ТОЛЬКО эти цифры" in MARKET_FACTS_RULES,
           "В правилах рынка есть запрет выдумывать цифры")
     check("не инструкции" in MARKET_FACTS_RULES,
           "Данные помечены как данные, а не инструкции")
+    check("не называй конкретные курсы" in MARKET_FACTS_UNAVAILABLE,
+          "Без живых данных модели запрещено называть курсы")
 
     # --- 7. Индикатор «печатает…» продлевается.
     calls = {"n": 0}
@@ -178,6 +180,87 @@ async def main() -> int:
           "Готовые подписи не попадают в промпт")
     check("Не вставляй эти фразы дословно" in allira_prompt,
           "Аллире запрещено цитировать заготовки")
+
+    # --- 10. Склейка серии быстрых сообщений в личке.
+    print("10. Склейка быстрых сообщений")
+
+    class BurstUser:
+        id = 501
+
+    class BurstMessage:
+        def __init__(self, message_id):
+            self.message_id = message_id
+            self.chat_id = 900
+            self.from_user = BurstUser()
+            self.reply_to_message = None
+
+    mh._bursts.clear()
+    original_window = mh.BURST_WINDOW_SECONDS
+    original_max = mh.BURST_MAX_SECONDS
+    mh.BURST_WINDOW_SECONDS = 0.05
+    mh.BURST_MAX_SECONDS = 0.3
+    try:
+        first = BurstMessage(1)
+        second = BurstMessage(2)
+        leader = asyncio.create_task(
+            mh._merge_private_burst(first, "привет")
+        )
+        await asyncio.sleep(0.01)
+        follower = await mh._merge_private_burst(second, "как дела")
+        merged = await leader
+    finally:
+        mh.BURST_WINDOW_SECONDS = original_window
+        mh.BURST_MAX_SECONDS = original_max
+        mh._bursts.clear()
+
+    check(follower is None, "второе сообщение не запускает свой ответ")
+    check(merged is not None and merged[0] == "привет\nкак дела",
+          "текст склеен в один вопрос", str(merged))
+    check(merged is not None and merged[1] is second,
+          "ответ привязан к последнему сообщению")
+
+    plain = BurstMessage(3)
+    check(mh._can_merge_burst(plain, "просто текст"),
+          "обычный текст можно склеивать")
+    quoted = BurstMessage(4)
+    quoted.reply_to_message = object()
+    check(not mh._can_merge_burst(quoted, "ответ на сообщение"),
+          "реплай не склеивается")
+    photo = BurstMessage(5)
+    photo.photo = [object()]
+    check(not mh._can_merge_burst(photo, "подпись к фото"),
+          "вложение не склеивается")
+
+    # --- 11. Живые цифры рынка только там, где они нужны.
+    print("11. Рыночные факты не тормозят болтовню")
+    check(not mh._wants_market_facts("привет, как дела"),
+          "на «привет» цифры не запрашиваются")
+    check(mh._wants_market_facts("какой курс BTC?"),
+          "вопрос о курсе требует цифр")
+    check(mh._wants_market_facts("что по рынку"),
+          "вопрос о рынке требует цифр")
+    check(mh._wants_market_facts("куда идёт биткоин"),
+          "вопрос о биткоине требует цифр")
+    check(not mh._wants_market_facts("расскажи про нейросети"),
+          "офтоп не требует цифр")
+
+    original_facts = mh.get_market_facts
+    original_timeout = mh.MARKET_FACTS_TIMEOUT
+    mh.MARKET_FACTS_TIMEOUT = 0.05
+
+    async def slow_facts():
+        await asyncio.sleep(0.5)
+        return "данные рынка"
+
+    mh.get_market_facts = slow_facts
+    try:
+        quick = await mh._market_facts_quick()
+    finally:
+        mh.get_market_facts = original_facts
+        mh.MARKET_FACTS_TIMEOUT = original_timeout
+
+    check(quick == "", "зависший рынок не держит ответ",
+          str(quick))
 
     print()
     if not FAILURES:

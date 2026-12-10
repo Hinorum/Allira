@@ -81,6 +81,31 @@ async def test_queue_timeout() -> None:
 
     await queue.shutdown()
 
+    # Отдельный запрос может не ждать все 45 секунд, если у него осталось
+    # меньше общего бюджета ответа.
+    queue2 = LlmQueue(workers=1, max_queue=10, max_wait=5.0)
+
+    async def slow2():
+        await asyncio.sleep(0.2)
+        return "slow2"
+
+    first2 = asyncio.create_task(queue2.submit(slow2))
+    await asyncio.sleep(0.01)
+    started = time.monotonic()
+    narrowed = False
+    try:
+        await queue2.submit(
+            lambda: asyncio.sleep(0, result="fast2"), max_wait=0.05
+        )
+    except QueueTimeout:
+        narrowed = True
+    elapsed = time.monotonic() - started
+
+    check(narrowed, "лимит ожидания можно сузить под бюджет запроса")
+    check(elapsed < 0.5, "суженный лимит соблюдается", f"{elapsed:.2f}с")
+    check(await first2 == "slow2", "соседняя задача не пострадала")
+    await queue2.shutdown()
+
 
 async def test_circuit_breaker() -> None:
     print("2. Circuit breaker пропускает сбойную основную модель")
@@ -95,7 +120,8 @@ async def test_circuit_breaker() -> None:
 
     calls: list[str] = []
 
-    async def fake_call(payload, headers, timeout=25.0, on_queue=None):
+    async def fake_call(payload, headers, timeout=25.0, on_queue=None,
+                        deadline=None):
         calls.append(payload["model"])
         return FakeResponse(f"ответ от {payload['model']}")
 
@@ -117,6 +143,52 @@ async def test_circuit_breaker() -> None:
     check(bool(answer), "ответ получен через фолбэк", answer)
     check(bool(calls) and calls[0] != primary,
           "заблокированная модель не вызывается первой", str(calls))
+
+
+async def test_llm_budget() -> None:
+    print("7. Общий бюджет ответа LLM")
+    import httpx
+
+    import utils.ai_responses as ai
+
+    calls = {"n": 0}
+
+    async def slow_call(payload, headers, timeout=25.0, on_queue=None,
+                        deadline=None):
+        calls["n"] += 1
+        await asyncio.sleep(min(timeout, 0.1))
+        raise httpx.ReadTimeout("модель зависла")
+
+    originals = (ai.LLM_TOTAL_BUDGET, ai.LLM_PRIMARY_TIMEOUT,
+                 ai.LLM_FALLBACK_TIMEOUT, ai._call_openrouter)
+    ai.LLM_TOTAL_BUDGET = 0.15
+    ai.LLM_PRIMARY_TIMEOUT = 0.1
+    ai.LLM_FALLBACK_TIMEOUT = 0.1
+    ai._call_openrouter = slow_call
+    ai.response_cache.clear()
+    ai._model_failures.clear()
+    ai._model_last_failure.clear()
+    started = time.monotonic()
+    try:
+        answer = await ai.get_llm_response(
+            "уникальный вопрос про бюджет ответа",
+            "системный промпт",
+            "test/budget-model",
+            "test-key",
+        )
+    finally:
+        (ai.LLM_TOTAL_BUDGET, ai.LLM_PRIMARY_TIMEOUT,
+         ai.LLM_FALLBACK_TIMEOUT, ai._call_openrouter) = originals
+        ai.response_cache.clear()
+        ai._model_failures.clear()
+        ai._model_last_failure.clear()
+
+    elapsed = time.monotonic() - started
+    check(answer == ai.ERR_TIMEOUT,
+          "по истечении бюджета — понятная ошибка", answer)
+    check(elapsed < 1.0, "ответ не тянется минутами", f"{elapsed:.2f}с")
+    check(calls["n"] <= 2, "фолбэки не перебираются после дедлайна",
+          str(calls["n"]))
 
 
 async def test_user_data_none() -> None:
@@ -231,6 +303,7 @@ async def main() -> int:
     test_autopost_schedule()
     test_image_signatures()
     await test_set_stat()
+    await test_llm_budget()
 
     print()
     if FAILURES:

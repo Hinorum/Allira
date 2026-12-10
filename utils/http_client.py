@@ -36,7 +36,14 @@ async def close_client():
         _client = None
 
 
-def with_retry(max_retries: int = 2, base_delay: float = 1.0):
+def with_retry(max_retries: int = 2, base_delay: float = 1.0,
+               retry_timeouts: bool = True):
+    """Повторить операцию при сетевом сбое.
+
+    retry_timeouts=False нужен вызовам с общим дедлайном (LLM): повтор
+    зависшего запроса тратит бюджет пользователя, а не экономит его.
+    Обрывы соединения (ReadError и т.п.) по-прежнему повторяются.
+    """
     def decorator(func):
         @wraps(func)
         async def wrapper(*args, **kwargs):
@@ -45,6 +52,8 @@ def with_retry(max_retries: int = 2, base_delay: float = 1.0):
                 try:
                     return await func(*args, **kwargs)
                 except RETRYABLE_ERRORS as e:
+                    if isinstance(e, httpx.TimeoutException) and not retry_timeouts:
+                        raise
                     last_error = e
                     if attempt < max_retries:
                         delay = base_delay * (2 ** attempt)

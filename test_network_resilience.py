@@ -4,6 +4,7 @@
 
   1. httpx.ReadError (обрыв уже открытого соединения) повторяется общим
      HTTP-клиентом, а не сразу превращается в «модель недоступна»;
+     таймауты LLM при этом не повторяются, чтобы не съедать бюджет ответа;
   2. обрыв long-polling соединения с Telegram — не ошибка обработчика:
      PTB перезапускает getUpdates сам, поэтому одиночный ReadError не
      должен слать админу «Ошибка бота (неизвестный чат, )».
@@ -86,6 +87,23 @@ async def test_read_error_retry() -> None:
         caught = True
     check(caught, "после исчерпания попыток ошибка доходит наверх")
     check(attempts["n"] == 2, "повторы не бесконечны", str(attempts["n"]))
+
+    # Таймаут LLM не повторяем: повтор зависшей модели съедает общий
+    # бюджет ответа, из-за чего фолбэки уже не успевают.
+    attempts["n"] = 0
+
+    @with_retry(max_retries=2, base_delay=0, retry_timeouts=False)
+    async def always_slow():
+        attempts["n"] += 1
+        raise httpx.ReadTimeout("model hung")
+
+    caught = False
+    try:
+        await always_slow()
+    except httpx.ReadTimeout:
+        caught = True
+    check(caught, "таймаут доходит наверх")
+    check(attempts["n"] == 1, "таймаут не повторяется", str(attempts["n"]))
 
 
 async def test_polling_network_error() -> None:

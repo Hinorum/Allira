@@ -45,8 +45,10 @@ MAX_QUEUE = 32
 # Больше этого времени ждать бессмысленно — пользователь уйдёт.
 # Раньше константа была объявлена, но нигде не проверялась: запрос мог
 # висеть в очереди неограниченно долго, пока воркеры заняты медленными
-# вызовами LLM.
-MAX_WAIT_SECONDS = 120
+# вызовами LLM. 45 секунд согласованы с общим бюджетом ответа (60 с):
+# после ожидания остаётся время на саму генерацию, а не на ещё один
+# таймаут.
+MAX_WAIT_SECONDS = 45
 
 
 @dataclass
@@ -179,11 +181,15 @@ class LlmQueue:
         self,
         factory: Callable[[], Awaitable[Any]],
         on_wait: Optional[Callable[[int], Awaitable[None]]] = None,
+        max_wait: Optional[float] = None,
     ) -> Any:
         """Поставить задачу в очередь и дождаться результата.
 
         on_wait(position) вызывается, если за запросом уже есть работа:
         position — номер в очереди (1 — ты первый в ожидании).
+        max_wait — дополнительный лимит ожидания для конкретного запроса
+        (например, остаток общего бюджета ответа LLM). Итоговое ожидание
+        меньшее из него и MAX_WAIT_SECONDS.
         """
         self._ensure_started()
         loop = asyncio.get_running_loop()
@@ -200,9 +206,11 @@ class LlmQueue:
             )
 
         position = self._queue.qsize() + 1
-        deadline = (
-            loop.time() + self._max_wait if self._max_wait > 0 else None
-        )
+        wait_limit = self._max_wait
+        if max_wait is not None:
+            wait_limit = (min(wait_limit, max_wait) if wait_limit > 0
+                          else max(0.0, max_wait))
+        deadline = loop.time() + wait_limit if wait_limit > 0 else None
         job = _Job(
             factory=factory,
             future=future,
@@ -229,7 +237,7 @@ class LlmQueue:
             self._timed_out += 1
             future.cancel()
             raise QueueTimeout(
-                f"ожидание в очереди превысило {self._max_wait:.0f} с"
+                f"ожидание в очереди превысило {wait_limit:.0f} с"
             )
         try:
             await asyncio.wait_for(job.started.wait(), timeout=remaining)
@@ -240,7 +248,7 @@ class LlmQueue:
             self._timed_out += 1
             future.cancel()
             raise QueueTimeout(
-                f"ожидание в очереди превысило {self._max_wait:.0f} с"
+                f"ожидание в очереди превысило {wait_limit:.0f} с"
             )
 
         return await future

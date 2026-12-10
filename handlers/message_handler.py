@@ -6,6 +6,7 @@ import os
 import re
 import random
 import time
+from dataclasses import dataclass
 from cachetools import TTLCache
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -18,7 +19,7 @@ from utils.ai_responses import (get_llm_response, decide_speaker,
                                 is_service_error, persona_service_error,
                                 ERR_RATE_LIMITED)
 from utils.answer_length import direct, plan_for
-from utils.market import get_market_facts, get_market_snapshot
+from utils.market import get_market_facts, MARKET_FACTS_UNAVAILABLE
 from utils.database import (
     check_rate_limit, upsert_user, log_message, is_user_banned
 )
@@ -31,10 +32,35 @@ RESPONSE_CHANCE = 0.3
 # На прямой вопрос в группе бот отвечает почти всегда: молчание на
 # «аллира, что будет с биткоином?» — худший возможный ответ чата.
 QUESTION_CHANCE = 0.85
-DM_COOLDOWN = 3.0
-DM_MAX_PER_MINUTE = 5
+# В личке это единственный собеседник-создатель, а не общий чат: очередь
+# LLM сама ограничивает параллельные вызовы, поэтому 3-секундный «отдых»
+# только раздражал. Быстрые серии сообщений дополнительно склеиваются ниже.
+DM_COOLDOWN = 1.0
+DM_MAX_PER_MINUTE = 8
 GROUP_COOLDOWN = 5.0
 GROUP_MAX_PER_MINUTE = 3
+
+# Склейка серии сообщений в личке. Человек часто пишет мысль в два-три
+# сообщения; без склейки бот отвечал на каждое отдельно, ответы приходили
+# не по порядку, а второй вопрос упирался в кулдаун «слишком часто».
+BURST_WINDOW_SECONDS = 1.0
+BURST_MAX_SECONDS = 4.0
+BURST_MAX_MESSAGES = 8
+BURST_MAX_CHARS = 2000
+_bursts: dict[tuple[int, int], "_Burst"] = {}
+
+# Живые цифры рынка нужны не на каждое «привет». Запрос к CoinGecko с
+# протухшим кэшем может ждать сеть несколько секунд, поэтому включаем его
+# только для рыночных вопросов и ограничиваем время ожидания.
+MARKET_FACTS_TIMEOUT = 2.0
+_MARKET_FACTS_RE = re.compile(
+    r"\b(?:btc|eth|ton|toncoin|usdt|bitcoin|ethereum|solana|sol|doge|"
+    r"dogecoin|биткоин|эфир|тон)\b|"
+    r"(?:курс|цен[аыу]|котиров|рынк|битк|эфир|альткоин|капитализац|"
+    r"доминац|график|свеч|памп|дамп|лонг|шорт|трейд|торг|бирж|инвест|"
+    r"портфел|обмен|профит|убыт)",
+    re.IGNORECASE,
+)
 
 # Как часто продлевать «печатает…». Telegram гасит индикатор через ~5
 # секунд, а модель на бесплатном тарифе думает дольше: без продления
@@ -568,6 +594,107 @@ def _history_for_prompt(context: ContextTypes.DEFAULT_TYPE, speaker: str) -> lis
     return turns
 
 
+@dataclass
+class _Burst:
+    """Пачка быстрых сообщений одного человека в личке."""
+
+    parts: list[str]
+    message: object
+    started: float
+    last_at: float
+
+
+def _can_merge_burst(message, raw_text: str) -> bool:
+    """Склеиваем только простой текст без вложений и цитат.
+
+    У фото, документа и реплая своя логика контекста: смешивать их с
+    соседним текстом в один промпт — значит потерять вложение или ответ
+    на конкретное сообщение.
+    """
+    if not raw_text or not raw_text.strip():
+        return False
+    if getattr(message, "reply_to_message", None) is not None:
+        return False
+    if _media_stub(message) or getattr(message, "document", None) is not None:
+        return False
+    return True
+
+
+async def _merge_private_burst(message, text: str):
+    """Подождать возможное продолжение и вернуть склеенный текст.
+
+    Первое сообщение становится ведущим: ждёт короткую паузу, забирает
+    дописанные следом реплики и отвечает одним запросом. Остальные
+    обработчики сразу выходят: ответ будет один, а не три подряд.
+    """
+    key = (message.chat_id, message.from_user.id)
+    now = time.monotonic()
+    burst = _bursts.get(key)
+    leader = burst is None or now - burst.last_at > BURST_WINDOW_SECONDS * 2
+
+    if leader:
+        burst = _Burst([], message, now, now)
+        _bursts[key] = burst
+    if len(burst.parts) < BURST_MAX_MESSAGES:
+        burst.parts.append(text)
+    burst.message = message
+    burst.last_at = now
+
+    if not leader:
+        return None
+
+    try:
+        while True:
+            now = time.monotonic()
+            quiet = now - burst.last_at
+            age = now - burst.started
+            if quiet >= BURST_WINDOW_SECONDS or age >= BURST_MAX_SECONDS:
+                break
+            await asyncio.sleep(min(
+                BURST_WINDOW_SECONDS - quiet,
+                BURST_MAX_SECONDS - age,
+                0.25,
+            ))
+    finally:
+        if _bursts.get(key) is burst:
+            _bursts.pop(key, None)
+
+    merged = "\n".join(burst.parts).strip()
+    if len(burst.parts) > 1:
+        logger.info(f"Склеено сообщений: {len(burst.parts)} "
+                    f"({len(merged)} символов)")
+    return merged[:BURST_MAX_CHARS], burst.message
+
+
+def _wants_market_facts(text: str) -> bool:
+    """Нужны ли ответу живые цифры рынка."""
+    return bool(_MARKET_FACTS_RE.search(text or ""))
+
+
+async def _no_facts() -> str:
+    return ""
+
+
+async def _market_facts_quick() -> str:
+    """Живые факты рынка с жёстким лимитом ожидания.
+
+    Кэш CoinGecko обычно отвечает мгновенно, но протухший кэш в момент
+    сбоя сети задерживал ответ на несколько секунд. Лучше ответить без
+    цифр, чем заставить человека смотреть на «печатает…».
+    """
+    try:
+        return await asyncio.wait_for(
+            get_market_facts(), timeout=MARKET_FACTS_TIMEOUT
+        )
+    except asyncio.TimeoutError:
+        logger.info("Факты рынка не успели за %.1f с — отвечаем без цифр",
+                    MARKET_FACTS_TIMEOUT)
+        return ""
+    except Exception as e:
+        logger.warning(f"Факты рынка недоступны: {e}")
+        return ""
+
+
 async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, is_private: bool = False):
     if not update.message:
         return
@@ -617,21 +744,11 @@ async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, i
         # Реакция на сообщение юзера: мелочь, а чат перестаёт быть
         # «роботом, который отвечает по расписанию». Ошибки игнорируем —
         # реакции у юзера могут быть выключены, и это не повод срывать
-        # ответ. Ставим ДО лимита: даже отклонённый по частоте запрос
-        # должен быть замечен.
+        # ответ.
         text = f"{raw_text} {media_stub}".strip()
         await _react(context, message, decide_speaker(text))
-        if user:
-            # Сначала лимит, потом счётчик: раньше upsert шёл первым и
-            # отклонённые попытки попадали в message_count как активность.
-            if not await check_rate_limit(user.id, message.chat_id, DM_COOLDOWN, DM_MAX_PER_MINUTE):
-                # Отказ — тоже голосом персонажа: «Слишком часто!» звучит
-                # как заглушка, а не как живой собеседник.
-                await message.reply_text(persona_service_error(
-                    ERR_RATE_LIMITED, decide_speaker(text)))
-                return
-            await upsert_user(user.id, user.username, user.first_name)
-        logger.info(f"Личное сообщение от {user.username} (len={len(text)})")
+        logger.info(f"Личное сообщение от {user.username if user else '?'} "
+                    f"(len={len(text)})")
     else:
         is_mention = f"@{bot_username}" in raw_text if bot_username else False
         # Реплай считается обращением к боту только если юзер отвечает на
@@ -681,6 +798,29 @@ async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, i
                 return
             await upsert_user(user.id, user.username, user.first_name)
 
+    # Быстрая серия в личке («привет» + «хотел спросить» + сам вопрос)
+    # уходит одним запросом: иначе бот отвечает на каждую строку отдельно,
+    # путает порядок и упирается в кулдаун.
+    if is_private and user and _can_merge_burst(message, raw_text):
+        merged = await _merge_private_burst(message, text)
+        if merged is None:
+            return
+        text, message = merged
+        # Ссылки из любой реплики серии должны попасть в контекст, а не
+        # только из первой.
+        raw_text = text
+
+    if is_private and user:
+        # Лимит проверяем уже после склейки: серия из трёх сообщений — это
+        # один вопрос, а не три запроса подряд.
+        if not await check_rate_limit(
+            user.id, message.chat_id, DM_COOLDOWN, DM_MAX_PER_MINUTE
+        ):
+            await message.reply_text(persona_service_error(
+                ERR_RATE_LIMITED, decide_speaker(text)))
+            return
+        await upsert_user(user.id, user.username, user.first_name)
+
     speaker = decide_speaker(text)
     model = bot_data["LANE_MODEL"] if speaker == "lane" else bot_data["DEFAULT_MODEL"]
 
@@ -711,27 +851,37 @@ async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, i
         # исходный текст юзера: иначе реплаи и вложения раздували бы
         # память диалога повторяющимися постами.
         user_prompt = _build_user_prompt(text, message)
-        doc_block = await _document_block(context, message)
+        link_block = _link_context(raw_text)
+
+        # Аллира отвечает про крипторынок, но живые цифры нужны не на
+        # каждое «привет». Блок фактов богаче прежнего снапшота (топ,
+        # лидеры роста и падения, TON) и содержит правило «только эти
+        # цифры». Кэш общий с автопостингом, в историю диалога не попадает
+        # (там хранится только исходный text).
+        want_facts = speaker == "allira" and _wants_market_facts(text)
+
+        # Документ, картинки и рынок не зависят друг от друга: качаем и
+        # считаем параллельно, иначе три сетевых ожидания складывались в
+        # одну длинную паузу перед первым токеном.
+        doc_block, images, facts = await asyncio.gather(
+            _document_block(context, message),
+            _collect_images(context, message),
+            _market_facts_quick() if want_facts else _no_facts(),
+        )
+        if want_facts and not facts:
+            # Вопрос о рынке, а живых цифр нет: прямо запрещаем выдумывать
+            # курсы. Иначе модель принимает отсутствие данных за свободу.
+            facts = MARKET_FACTS_UNAVAILABLE
+        if facts:
+            user_prompt = f"{facts}\n\n{user_prompt}"
         if doc_block:
             user_prompt = f"{user_prompt}\n\n{doc_block}"
-        link_block = _link_context(raw_text)
         if link_block:
             user_prompt = f"{user_prompt}\n\n{link_block}"
-
-        # Аллира отвечает про крипторынок — без живых цифр модель выдумывает
-        # курсы. Блок фактов богаче прежнего снапшота (топ, лидеры роста и
-        # падения, TON) и содержит правило «только эти цифры». Кэш общий с
-        # автопостингом, в историю диалога не попадает (там хранится только
-        # исходный text).
-        if speaker == "allira":
-            facts = await get_market_facts()
-            if facts:
-                user_prompt = f"{facts}\n\n{user_prompt}"
 
         # Фото/картинки-документы/превью гиф и видео текущего сообщения и
         # цитаты → vision-канал. Модель для картинок своя: текстовые из
         # FALLBACK отклоняют image_url (400).
-        images = await _collect_images(context, message)
         if images:
             model = bot_data.get("VISION_MODEL", model)
 
@@ -742,6 +892,7 @@ async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, i
         prev_overflow = int((context.user_data or {}).get(ANSWER_OVERFLOW_KEY) or 0)
         plan = plan_for(text, prev_overflow)
 
+        llm_started = time.perf_counter()
         response = await get_llm_response(
             user_prompt=user_prompt,
             system_prompt=f"{load_prompt(speaker)}\n\n{plan.directive}",
@@ -751,6 +902,8 @@ async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, i
             images=images or None,
             on_queue=on_queue,
         )
+        logger.info("LLM ответ за %.1f с (%s)",
+                    time.perf_counter() - llm_started, speaker)
 
         # Сервисную ошибку («Слишком много запросов!», «Все модели
         # недоступны») в историю не кладём: она не ответ бота, а заглушка
@@ -791,10 +944,11 @@ async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, i
             from utils.ai_responses import ERR_TECHNICAL
             error_text = persona_service_error(ERR_TECHNICAL, speaker)
             try:
-                if is_private:
-                    await update.message.reply_text(error_text)
-                else:
-                    await message.reply_text(error_text, reply_to_message_id=message.message_id)
+                # message — последняя реплика серии: ошибка должна висеть
+                # под тем сообщением, которое человек только что отправил.
+                await message.reply_text(
+                    error_text, reply_to_message_id=message.message_id
+                )
             except Exception as send_error:
                 logger.error(f"Не удалось отправить сообщение об ошибке: {send_error}")
 

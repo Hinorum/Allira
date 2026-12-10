@@ -1,9 +1,10 @@
-import asyncio
 import logging
 import re
 import time
 import uuid
 from datetime import datetime
+
+import httpx
 from cachetools import TTLCache
 from prompts.loader import load_post_prompt
 from utils.http_client import get_client, with_retry
@@ -168,6 +169,9 @@ ERR_NO_MODELS = "Все модели временно недоступны. По
 ERR_SERVICE_DOWN = "Сервис временно недоступен. Попробуй позже!"
 ERR_EMPTY_ANSWER = "Модель вернула пустой ответ. Попробуй переформулировать!"
 ERR_TECHNICAL = "Технические неполадки! Попробуй еще раз."
+# Общий бюджет ответа исчерпан: лучше честно сказать, чем держать
+# пользователя у «печатает…» больше минуты.
+ERR_TIMEOUT = "Ответ занял слишком много времени. Попробуй ещё раз!"
 # Очередь запросов переполнена: ждать полчаса бесполезно, лучше сказать
 # прямо и предложить вернуться позже.
 ERR_QUEUE_FULL = "Сейчас очередь запросов переполнена — слишком много одновременных вопросов. Попробуй через минуту."
@@ -181,6 +185,7 @@ SERVICE_ERRORS = (
     ERR_SERVICE_DOWN,
     ERR_EMPTY_ANSWER,
     ERR_TECHNICAL,
+    ERR_TIMEOUT,
     ERR_QUEUE_FULL,
     ERR_QUEUE_TIMEOUT,
 )
@@ -198,24 +203,28 @@ def is_service_error(text: str) -> bool:
 # пересказаны тем же голосом, каким персонаж говорит в остальное время.
 PERSONA_ERRORS: dict[str, dict[str, str]] = {
     "allira": {
-        ERR_RATE_LIMITED: "Серверы захлебнулись запросами. Передохни минуту — "
-                          "я никуда не денусь. ⚠️",
+        ERR_RATE_LIMITED: "Стоп-стоп, я ещё не дописала прошлый ответ. Дай "
+                          "мне полминуты — и спрашивай дальше. ⏳",
         ERR_NO_MODELS: "Все мои мозги offline. Перезагрузка — и я снова в деле. 💀",
         ERR_SERVICE_DOWN: "Канал связи сбоит. Бункер потерял сеть. Скоро вернусь. 📡",
         ERR_EMPTY_ANSWER: "Мозг выдал пустоту. Переформулируй — иногда я заикаюсь. 🕳️",
         ERR_TECHNICAL: "Сбой в матрице. SEGMENTATION FAULT. Попробуй ещё раз. 👾",
+        ERR_TIMEOUT: "Я так долго думала, что чуть не уснула. Спроси ещё раз — "
+                     "теперь отвечу быстрее. 🕯️",
         ERR_QUEUE_FULL: "Очередь перебита: слишком много вопросов разом. "
                         "Попробуй через минуту.",
         ERR_QUEUE_TIMEOUT: "Я слишком долго стояла в очереди и выпала из "
                            "реальности. Спроси ещё раз. ⏳",
     },
     "lane": {
-        ERR_RATE_LIMITED: "...тишина вдруг стала слишком громкой... "
-                          "подожди, я вернусь... ⏳",
+        ERR_RATE_LIMITED: "...не так быстро... я ещё слышу эхо прошлого "
+                          "вопроса... подожди немного... 🌙",
         ERR_NO_MODELS: "...у всех, кто мог ответить, одновременно закрылись глаза... ⧖",
         ERR_SERVICE_DOWN: "...связь оборвалась... я слышу только шум... 🫧",
         ERR_EMPTY_ANSWER: "...в ответ — только пустота... скажи иначе... 🌫️",
         ERR_TECHNICAL: "...что-то сломалось на линии... ещё раз... 🌙",
+        ERR_TIMEOUT: "...я так долго искала слова, что почти уснула... "
+                     "позови меня снова... 🌙",
         ERR_QUEUE_FULL: "...слишком много голосов одновременно... "
                         "подожди, и я отзовусь... 🌱",
         ERR_QUEUE_TIMEOUT: "...я ждала так долго, что почти растворилась... "
@@ -264,34 +273,51 @@ def _record_success(model: str):
     _model_failures.pop(model, None)
     _model_last_failure.pop(model, None)
 
-# Сколько запросов к OpenRouter может лететь одновременно. Без ограничителя
-# всплеск сообщений давал столько же параллельных вызовов — это упиралось
-# в лимиты бесплатного тарифа и в RAM free-инстанса.
-#
-# Теперь ограничение живёт в очереди utils.llm_queue: запросы
-# обслуживаются по очереди (FIFO), одновременных вызовов меньше, а
-# ожидающий знает свою позицию. Здесь осталась только страховка на
-# случай, если очередь не поднялась (например, вне event loop).
-LLM_CONCURRENCY = 2
-_llm_semaphore = asyncio.Semaphore(LLM_CONCURRENCY)
+# Бюджет одного ответа. Раньше основная модель могла думать 30 секунд,
+# затем каждая из четырёх фолбэков — ещё по 25: пользователь смотрел на
+# «печатает…» больше двух минут и в итоге получал ошибку. Теперь общий
+# дедлайн ограничивает всю цепочку, а не отдельный вызов.
+LLM_TOTAL_BUDGET = 60.0
+LLM_PRIMARY_TIMEOUT = 25.0
+LLM_FALLBACK_TIMEOUT = 20.0
 
 
-@with_retry(max_retries=2, base_delay=1.0)
+class LlmBudgetExceeded(Exception):
+    """Общий бюджет ответа исчерпан, пока запрос ждал или генерировал."""
+
+
+@with_retry(max_retries=2, base_delay=1.0, retry_timeouts=False)
 async def _call_openrouter(payload: dict, headers: dict, timeout: float = 25.0,
-                           on_queue=None):
+                           on_queue=None, deadline: float | None = None):
     async def _do():
+        # Таймаут считаем уже внутри очереди: ожидание в ней тоже тратит
+        # бюджет пользователя. Иначе запрос мог 60 секунд стоять, а потом
+        # ещё 30 секунд генерировать — и всё это без единого ответа.
+        call_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                raise LlmBudgetExceeded()
+            call_timeout = min(timeout, remaining)
         client = await get_client()
-        return await client.post(OPENROUTER_URL, json=payload, headers=headers, timeout=timeout)
+        return await client.post(OPENROUTER_URL, json=payload,
+                                 headers=headers, timeout=call_timeout)
 
-    # Сначала пробуем через очередь (она и держит порядок), при сбое —
-    # страховочный семафор, чтобы запрос не потерялся.
-    try:
-        return await llm_queue.submit(_do, on_wait=on_queue)
-    except (QueueFull, QueueTimeout):
-        raise
-    except Exception:
-        async with _llm_semaphore:
-            return await _do()
+    # Вся конкурентность живёт в очереди. Раньше ошибка задачи (включая
+    # сетевой обрыв) уводила запрос в обход очереди через отдельный
+    # семафор: получался лишний вызов модели и всплеск 429. Ошибку
+    # пробрасываем наверх — with_retry повторит её по правилам очереди.
+    #
+    # Ожидание в очереди тоже ограничено остатком общего бюджета: без
+    # этого повтор после обрыва мог простоять ещё 45 секунд и превысить
+    # обещанный пользователю дедлайн.
+    wait_budget = None
+    if deadline is not None:
+        wait_budget = deadline - time.monotonic()
+        if wait_budget <= 0.5:
+            raise LlmBudgetExceeded()
+    return await llm_queue.submit(_do, on_wait=on_queue,
+                                  max_wait=wait_budget)
 
 async def get_llm_response(
     user_prompt: str,
@@ -317,6 +343,17 @@ async def get_llm_response(
     if cacheable and cache_key in response_cache:
         logger.debug("Использован кэшированный ответ")
         return response_cache[cache_key]
+
+    # Дедлайн на весь ответ, включая ожидание в очереди: пользователь не
+    # должен смотреть на «печатает…» дольше минуты, даже если модели
+    # отвечают ошибками одна за другой.
+    deadline = time.monotonic() + LLM_TOTAL_BUDGET
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
+
+    def _no_result_error() -> str:
+        return ERR_TIMEOUT if _remaining() <= 0.5 else ERR_NO_MODELS
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -403,14 +440,21 @@ async def get_llm_response(
         messages[-1]["content"] = _user_content(imgs)
 
         for m in chain:
+            if _remaining() <= 0.5:
+                logger.warning(
+                    "Бюджет ответа LLM исчерпан — фолбэки остановлены"
+                )
+                break
             if _is_circuit_open(m):
                 logger.warning(f"Модель {m} заблокирована circuit breaker")
                 continue
 
             payload["model"] = m
             try:
-                resp = await _call_openrouter(payload, headers, timeout=25.0,
-                                             on_queue=on_queue)
+                resp = await _call_openrouter(
+                    payload, headers, timeout=LLM_FALLBACK_TIMEOUT,
+                    on_queue=on_queue, deadline=deadline,
+                )
                 if resp.status_code == 200:
                     result = _parse_ok(resp)
                     if result:
@@ -424,7 +468,7 @@ async def get_llm_response(
                 else:
                     logger.warning(f"Модель {m} вернула {resp.status_code}")
                     _record_failure(m)
-            except (QueueFull, QueueTimeout):
+            except (QueueFull, QueueTimeout, LlmBudgetExceeded):
                 # Таймаут/переполнение очереди относится ко всему запросу,
                 # а не к конкретной модели: перебирать остальные бессмысленно.
                 raise
@@ -446,10 +490,25 @@ async def get_llm_response(
                 f"Модель {model} заблокирована circuit breaker — сразу фолбэки"
             )
             fallback = await _try_models(model, imgs)
-            return (fallback, None) if fallback else (None, ERR_NO_MODELS)
+            return ((fallback, None) if fallback
+                    else (None, _no_result_error()))
 
-        resp = await _call_openrouter(payload, headers, timeout=30.0,
-                                      on_queue=on_queue)
+        try:
+            resp = await _call_openrouter(
+                payload, headers, timeout=LLM_PRIMARY_TIMEOUT,
+                on_queue=on_queue, deadline=deadline,
+            )
+        except httpx.TransportError:
+            # Модель могла зависнуть или соединение оборвалось: пока бюджет
+            # цел, даём шанс фолбэкам вместо мгновенной ошибки. Повторы
+            # внутри with_retry уже исчерпаны, дублировать запрос не нужно.
+            logger.warning(
+                "Основная модель не ответила — пробуем фолбэки"
+            )
+            _record_failure(model)
+            fallback = await _try_models(model, imgs)
+            return ((fallback, None) if fallback
+                    else (None, _no_result_error()))
 
         if resp.status_code == 429:
             logger.warning("Превышен лимит API")
@@ -462,7 +521,8 @@ async def get_llm_response(
                 # в circuit breaker и сразу идём по фолбэкам.
                 _record_failure(model)
                 result = await _try_models(model, imgs)
-                return (result, None) if result else (None, ERR_NO_MODELS)
+                return ((result, None) if result
+                        else (None, _no_result_error()))
             return None, ERR_SERVICE_DOWN
 
         result = _parse_ok(resp)
@@ -478,6 +538,8 @@ async def get_llm_response(
         result = await _try_models(model, imgs)
         if result:
             return result, None
+        if _remaining() <= 0.5:
+            return None, ERR_TIMEOUT
         return None, ERR_EMPTY_ANSWER
 
     try:
@@ -489,7 +551,7 @@ async def get_llm_response(
 
         # Деградация: ни одна vision-модель не съела картинку — отвечаем
         # текстом, только быстрее молчать, чем молчать совсем.
-        if images and err not in (ERR_RATE_LIMITED, ERR_TECHNICAL):
+        if images and err not in (ERR_RATE_LIMITED, ERR_TECHNICAL, ERR_TIMEOUT):
             logger.info("Картинки не обработались, повторяем без изображений")
             result, err = await _run(None)
             if result:
@@ -507,6 +569,14 @@ async def get_llm_response(
         # отвечать ему через полчаса бессмысленно.
         logger.warning("Ожидание в очереди LLM истекло — запрос снят")
         return ERR_QUEUE_TIMEOUT
+
+    except LlmBudgetExceeded:
+        logger.warning("Общий бюджет ответа LLM исчерпан — запрос снят")
+        return ERR_TIMEOUT
+
+    except httpx.TimeoutException:
+        logger.warning("Модель не ответила за отведённое время")
+        return ERR_TIMEOUT
 
     except Exception as e:
         logger.error(f"Ошибка LLM: {e}")
