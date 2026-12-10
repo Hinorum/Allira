@@ -5,6 +5,17 @@ from functools import wraps
 
 logger = logging.getLogger(__name__)
 
+# Обрывы уже открытого соединения, которые лечатся повтором: ReadError,
+# WriteError и CloseError входят в httpx.NetworkError, RemoteProtocolError —
+# в httpx.ProtocolError. Раньше здесь были только ConnectError и
+# RemoteProtocolError, поэтому ReadError от Render/NAT/прокси сразу уходил
+# наверх: LLM-модель считалась сломанной, а рынок — недоступным.
+RETRYABLE_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.ProtocolError,
+)
+
 _client: httpx.AsyncClient | None = None
 
 
@@ -33,7 +44,7 @@ def with_retry(max_retries: int = 2, base_delay: float = 1.0):
             for attempt in range(max_retries + 1):
                 try:
                     return await func(*args, **kwargs)
-                except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as e:
+                except RETRYABLE_ERRORS as e:
                     last_error = e
                     if attempt < max_retries:
                         delay = base_delay * (2 ** attempt)

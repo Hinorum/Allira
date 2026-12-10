@@ -20,7 +20,7 @@ from telegram import (
     BotCommandScopeAllGroupChats,
     BotCommandScopeChat,
 )
-from telegram.error import Conflict
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -586,6 +586,39 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
 _ALERT_DELAYS = (300, 1800, 7200, 43200)
 _alert_cache: TTLCache = TTLCache(maxsize=256, ttl=_ALERT_DELAYS[-1])
 
+# Ошибки getUpdates приходят в error_handler с update=None: это не падение
+# обработчика, а обрыв long-polling соединения. PTB повторяет такой запрос
+# сам, поэтому одиночный ReadError не должен выглядеть как «бот сломался».
+# Админу пишем только если обрывы идут дольше полуминуты, и не чаще раза в час.
+_POLLING_ALERT_AFTER = 30.0
+_POLLING_ALERT_REPEAT = 3600.0
+_POLLING_RESET_AFTER = 120.0
+_polling_net_state = {"count": 0, "first": 0.0, "last": 0.0, "alerted": 0.0}
+
+
+def _polling_net_alert(now: float) -> bool:
+    """Учесть обрыв поллинга и решить, пора ли тревожить админа.
+
+    Счётчик сбрасывается, если предыдущая ошибка была давно: это уже новый
+    эпизод, а не продолжение старого. Время последнего алерта не сбрасываем,
+    чтобы затяжной флап не присылал сообщение каждый час заново.
+    """
+    state = _polling_net_state
+    if state["last"] and now - state["last"] > _POLLING_RESET_AFTER:
+        state["count"] = 0
+        state["first"] = 0.0
+
+    state["count"] += 1
+    state["last"] = now
+    if not state["first"]:
+        state["first"] = now
+
+    if (now - state["first"] >= _POLLING_ALERT_AFTER
+            and now - state["alerted"] >= _POLLING_ALERT_REPEAT):
+        state["alerted"] = now
+        return True
+    return False
+
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     """Ловит необработанные исключения: пишет в лог и сообщает админу.
@@ -602,9 +635,28 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         logger.warning(f"Конфликт поллинга (другой инстанс): {error}")
         return
 
-    # У ошибок JobQueue нет апдейта, зато есть context.job — по его имени
-    # видно, какая фоновая задача упала, вместо бесполезного «неизвестный чат».
     job = getattr(context, "job", None)
+
+    # Сеть Telegram: PTB уже перезапускает getUpdates с backoff. Это не
+    # ошибка чата и не повод писать «неизвестный чат» — только лог, а при
+    # затяжном обрыве один понятный алерт админу.
+    if (update is None and job is None
+            and isinstance(error, (NetworkError, TimedOut))):
+        logger.warning(f"Сбой сети Telegram при получении апдейтов: {error}")
+        if config.admin_chat_id and _polling_net_alert(time.time()):
+            try:
+                await context.bot.send_message(
+                    config.admin_chat_id,
+                    "Связь с Telegram нестабильна: идут обрывы при получении "
+                    "апдейтов. Бот повторяет попытки сам; если сообщения не "
+                    "приходят — проверь сервис на Render."
+                )
+            except Exception as e:
+                logger.error(f"Не удалось отправить алерт админу: {e}")
+        return
+
+    # У ошибок JobQueue нет апдейта, зато есть context.job — по его имени
+    # видно, какая фоновая задача упала.
     if job is not None:
         logger.error(f"Необработанная ошибка в задаче {job.name}", exc_info=error)
     else:
@@ -612,13 +664,19 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
     chat = getattr(update, "effective_chat", None)
     user = getattr(update, "effective_user", None)
-    where = "неизвестный чат"
+    where_parts: list[str] = []
     if chat is not None:
-        where = f"чат {getattr(chat, 'id', '?')}"
+        where_parts.append(f"чат {getattr(chat, 'id', '?')}")
     elif job is not None:
-        where = f"задача {job.name}"
-    who = f"от {user.id}" if user else ""
-    alert_key = f"{where}|{type(error).__name__}:{str(error)[:200]}"
+        where_parts.append(f"задача {job.name}")
+    else:
+        where_parts.append("без апдейта")
+    if user is not None:
+        where_parts.append(f"от {getattr(user, 'id', '?')}")
+    where = ", ".join(where_parts)
+    detail = (f"{type(error).__name__}: {error}" if str(error)
+              else type(error).__name__)
+    alert_key = f"{where}|{detail[:200]}"
     try:
         record = _alert_cache.get(alert_key)
         now = time.time()
@@ -628,7 +686,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
             _alert_cache[alert_key] = (count, now + delay)
             await context.bot.send_message(
                 config.admin_chat_id,
-                f"Ошибка бота ({where}, {who}):\n{type(error).__name__}: {error}"[:1000]
+                f"Ошибка бота ({where}):\n{detail}"[:1000]
             )
     except Exception as e:
         logger.error(f"Не удалось отправить алерт админу: {e}")
@@ -661,9 +719,21 @@ def build_application() -> Application:
     # LLM-запрос или синк кошелька останавливал бы бота для всех юзеров.
     # Ограниченный семафор — чтобы всплеск не выжег free-лимиты OpenRouter.
     # В PTB 21.1.1 этот флаг есть только у билдера, у run_polling его нет.
+    # Пул на 8 соединений вместо одного: при четырёх параллельных апдейтах
+    # и фоновых задачах общий пул в один сокет заставлял ответы ждать друг
+    # друга. Таймауты мягче дефолтных (5 с): Render иногда отвечает медленно,
+    # и пяти секунд не хватало даже на sendMessage.
     application = Application.builder() \
         .token(config.bot_token) \
         .concurrent_updates(4) \
+        .connection_pool_size(8) \
+        .connect_timeout(10.0) \
+        .read_timeout(20.0) \
+        .write_timeout(20.0) \
+        .pool_timeout(10.0) \
+        .get_updates_connect_timeout(10.0) \
+        .get_updates_read_timeout(10.0) \
+        .get_updates_pool_timeout(10.0) \
         .post_init(post_init) \
         .post_shutdown(post_shutdown) \
         .build()
