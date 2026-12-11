@@ -835,7 +835,26 @@ async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, i
     # завис. Сообщение удаляется, как только ответ пришёл.
     queue_notice = {"id": None}
 
+    async def clear_queue_notice() -> None:
+        """Убрать прошлое уведомление перед новым или после ответа.
+
+        Повтор запроса и переход к фолбэк-модели снова проходят через
+        очередь. Без очистки в чате оставалась стопка «⏳ В очереди N»,
+        а удалялось только последнее.
+        """
+        notice_id = queue_notice["id"]
+        if notice_id is None:
+            return
+        queue_notice["id"] = None
+        try:
+            await context.bot.delete_message(
+                chat_id=message.chat_id, message_id=notice_id,
+            )
+        except Exception:
+            pass
+
     async def on_queue(position: int) -> None:
+        await clear_queue_notice()
         try:
             sent = await message.reply_text(
                 f"⏳ В очереди {position} — отвечу, как освободится. "
@@ -953,16 +972,9 @@ async def _process_message(update: Update, context: ContextTypes.DEFAULT_TYPE, i
                 logger.error(f"Не удалось отправить сообщение об ошибке: {send_error}")
 
     finally:
-        # Уведомление о очереди убираем в любом случае: и после ответа,
+        # Уведомление об очереди убираем в любом случае: и после ответа,
         # и после ошибки, иначе «⏳ в очереди» висит в чате навсегда.
-        if queue_notice["id"] is not None:
-            try:
-                await context.bot.delete_message(
-                    chat_id=message.chat_id, message_id=queue_notice["id"],
-                )
-            except Exception:
-                pass
-            queue_notice["id"] = None
+        await clear_queue_notice()
 
         typing_stop.set()
         typing_task.cancel()
