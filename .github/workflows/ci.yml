@@ -7,7 +7,10 @@ on:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    # ubuntu-latest уже указывает на 26.04, а сборки Python 3.11.11 для неё
+    # в actions/python-versions ещё нет — setup-python падал до запуска
+    # тестов. Держим 24.04, пока Render и прод закреплены на 3.11.11.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
