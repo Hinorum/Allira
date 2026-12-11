@@ -24,7 +24,14 @@ import io
 import logging
 import time
 from decimal import Decimal
-from typing import IO, Optional
+from typing import IO, TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    # Только для аннотаций: reportlab и tax_report не импортируются на
+    # старте, иначе ленивые импорты снова потянут тяжёлые зависимости.
+    from reportlab.platypus import TableStyle
+
+    from utils.tax_report import YearSummary
 
 # reportlab и openpyxl тяжёлые: ~20 МБ RSS и сотни миллисекунд на старте.
 # Импортируем их внутри генераторов, чтобы бот поднимался быстрее, а платил
