@@ -22,7 +22,12 @@ from io import BytesIO
 
 from telegram.ext import ContextTypes
 
-from utils.ai_responses import generate_post_content, is_service_error
+from utils.ai_responses import (
+    generate_post_content,
+    is_service_error,
+    looks_like_reasoning,
+    strip_reasoning,
+)
 from utils.common import escape_html
 from utils.config import DEFAULT_COLLECTIONS
 from utils.database import _sync_get_stat, increment_stat, set_stat
@@ -296,10 +301,16 @@ async def do_autoposting(context: ContextTypes.DEFAULT_TYPE):
             bot_data["DEFAULT_MODEL"],
             bot_data["OPENROUTER_API_KEY"]
         )
+        post_content = strip_reasoning(post_content or "").strip()
 
-        # Модель могла вернуть пустую строку или сервисную заглушку —
-        # тогда отдаём честный текст по теме, а не пустой пост.
-        if not post_content or not post_content.strip() or is_service_error(post_content.strip()):
+        # Модель могла вернуть пустую строку, сервисную заглушку или
+        # рассуждения вместо поста — тогда отдаём честный текст по теме,
+        # а не сырой reasoning в канал.
+        if (
+            not post_content
+            or is_service_error(post_content)
+            or looks_like_reasoning(post_content)
+        ):
             logger.warning("Модель не дала текст поста — беру заглушку по теме")
             post_content = (
                 get_fallback_nft_data() if post_type == "nft"

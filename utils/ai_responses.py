@@ -34,10 +34,10 @@ _model_last_failure: dict[str, float] = {}
 CIRCUIT_BREAKER_THRESHOLD = 3
 CIRCUIT_BREAKER_RESET = 300
 
-# Структурированный разбор рассуждений вместо эвристики по регуляркам.
-# Модели-размышляющие (reasoning) возвращают служебные размышления в поле
-# reasoning/reasoning_content — их мы вырезаем на уровне ответа, а не угадываем
-# по тексту пользователя.
+# Рассуждения reasoning-моделей — внутренний монолог, а не ответ.
+# В OpenRouter они приходят в полях reasoning/reasoning_content, но некоторые
+# модели пишут «Here's a thinking process: ...» прямо в content. Ни то, ни
+# другое нельзя показывать пользователю или публиковать в канал.
 _STRUCTURED_REASONING_KEYS = ("reasoning", "reasoning_content")
 
 # Нуль-байт как разделитель: промпты склеиваются однозначно, без риска коллизии
@@ -47,6 +47,53 @@ _CACHE_SEP = "\x00"
 
 def _cache_source(user_prompt: str, system_prompt: str) -> str:
     return user_prompt + _CACHE_SEP + system_prompt
+
+# Явные заголовки служебных рассуждений. Строки сверяются с начала строки,
+# чтобы не вырезать обычный текст, где эти слова встретились в предложении.
+_REASONING_START_RE = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*(?:"
+    r"here(?:'s| is) (?:a |my )?(?:thinking|thought) process|"
+    r"thinking process|thought process|reasoning process|"
+    r"let me think|let'?s think|chain[- ]of[- ]thought|"
+    r"analyze (?:the )?user input|analysis:|reasoning:|"
+    r"сначала разберу|давайте разберём|анализ запроса|"
+    r"ход мысли|внутренние размышления|план (?:ответа|поста)"
+    r")(?=\s|:|$)"
+)
+
+# Мета-поля промпта, которые модель пересказывает в рассуждениях
+# («Role/Persona», «Channel Style Guidelines», «Current Data»...).
+_REASONING_META_RE = re.compile(
+    r"(?im)^\s*(?:[-*•]\s*)?(?:\d+[.)]\s*)?(?:\*\*|__)?\s*(?:"
+    r"role\s*/\s*persona|channel style guidelines|task format|"
+    r"current data:|user input:|target audience:|"
+    r"role:|persona:|theme:|"
+    r"роль\s*/\s*персона|стиль (?:для )?канала|требования к формату|"
+    r"целевая аудитория"
+    r")"
+)
+
+_REASONING_STEP_RE = re.compile(
+    r"(?im)^\s*\d+[.)]\s*(?:analyze|analysis|draft|plan|determine|identify|"
+    r"check|rewrite|format|apply|compose|structure|understand|write|create|"
+    r"consider|review|parse|extract|select|keep|avoid|ensure|анализ|"
+    r"разбор|план|провер|черновик|собер|сформул)\w*"
+)
+
+# Блоки <think>...</think> в content.
+_THINK_BLOCK_RE = re.compile(
+    r"<(think|thinking|reasoning)>[\s\S]*?(?:</\1>|$)",
+    re.IGNORECASE,
+)
+
+# Явная граница готового ответа после рассуждений.
+_FINAL_ANSWER_RE = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*(?:"
+    r"final answer|final response|final post|"
+    r"итоговый ответ|финальный ответ|финальный вариант|"
+    r"готовый пост|итоговый пост|финальный текст"
+    r")\s*:\s*(?:\*\*|__)?\s*"
+)
 
 # Эвристика по префиксам остаётся только как страховка для моделей, которые
 # пишут рассуждения прямо в content. Порог — только явные служебные обороты.
@@ -58,11 +105,22 @@ _PREFIX_HINTS = (
     "Останавливаюсь на",
     "Финальный вариант:",
     "Итоговый ответ:",
+    "Here's a thinking process",
+    "Here is a thinking process",
+    "Thinking process:",
+    "Thought process:",
+    "Analyze User Input",
+    "Let me think",
+    "Let's think",
 )
 
 
 def extract_reasoning(data: dict) -> str | None:
-    """Достаёт рассуждение из reasoning-моделей по структуре ответа."""
+    """Достаёт рассуждение из ответа только для диагностики.
+
+    Это не ответ: подставлять reasoning вместо content нельзя — именно так
+    в канал попал «Here's a thinking process: ...».
+    """
     for key in _STRUCTURED_REASONING_KEYS:
         value = data.get(key)
         if isinstance(value, str) and value.strip():
@@ -107,36 +165,76 @@ def _drop_reasoning_fence(match: re.Match) -> str:
     return block
 
 
+def _looks_like_reasoning_paragraph(para: str) -> bool:
+    lines = [line.strip() for line in para.splitlines() if line.strip()]
+    if not lines:
+        return False
+    first = lines[0].lower()
+    if any(first.startswith(hint.lower()) for hint in _PREFIX_HINTS):
+        return True
+    meta_hits = sum(1 for line in lines if _REASONING_META_RE.match(line))
+    return meta_hits >= 2 or bool(_REASONING_META_RE.match(lines[0]))
+
+
+def looks_like_reasoning(text: str) -> bool:
+    """True, если текст — рассуждения или служебный разбор задания."""
+    if not text or not text.strip():
+        return False
+    clean = _THINK_BLOCK_RE.sub("", text).strip()
+    if not clean:
+        return True
+    if _REASONING_START_RE.search(clean) or _REASONING_STEP_RE.search(clean):
+        return True
+    return len(_REASONING_META_RE.findall(clean)) >= 2
+
+
 def strip_reasoning(text: str) -> str:
-    """Убирает рассуждения, попавшие в content. Работает по абзацам, не по строкам."""
+    """Убирает рассуждения, попавшие в content.
+
+    Возвращает пустую строку, если осмысленного ответа не осталось: это
+    сигнал попробовать другую модель, а не показывать внутренний монолог.
+    Раньше в таком случае возвращался исходный текст — и «Here's a thinking
+    process: ...» уходил в чат и канал вместо поста.
+    """
     if not text:
         return text
 
+    result = _THINK_BLOCK_RE.sub("", text)
+
+    # Если модель явно обозначила готовый ответ после рассуждений, берём
+    # только его.
+    final_match = _FINAL_ANSWER_RE.search(result)
+    if final_match:
+        result = result[final_match.end():]
+
+    trimmed = result.strip()
+    if not trimmed:
+        return ""
+    if _REASONING_START_RE.search(trimmed) or _REASONING_STEP_RE.search(trimmed):
+        # Рассуждения без обозначенного финала: нельзя угадать, где кончается
+        # план и начинается ответ, поэтому отклоняем текст целиком.
+        return ""
+    if len(_REASONING_META_RE.findall(trimmed)) >= 2:
+        return ""
+
     # Разбираем по абзацам: рассуждение почти всегда отдельным блоком,
     # а ответ — финальным. Резать по строкам опасно, это портило текст по середине.
-    paragraphs = [p for p in re.split(r'\n\s*\n', text) if p.strip()]
+    paragraphs = [p for p in re.split(r'\n\s*\n', trimmed) if p.strip()]
     if not paragraphs:
-        return text
+        return ""
+    first_lines = [line.strip() for line in paragraphs[0].splitlines() if line.strip()]
+    if first_lines and _REASONING_META_RE.match(first_lines[0]):
+        return ""
 
     kept: list[str] = []
-    for idx, para in enumerate(paragraphs):
-        first_line = para.strip().split('\n', 1)[0].lower()
-        is_reasoning = any(first_line.startswith(hint.lower()) for hint in _PREFIX_HINTS)
-        if not is_reasoning:
-            kept.append(para)
-        elif idx == len(paragraphs) - 1 and not kept:
-            # Весь текст выглядит как рассуждение — лучше отдать его, чем молчать
-            return text
+    for para in paragraphs:
+        if _looks_like_reasoning_paragraph(para):
+            continue
+        kept.append(para)
 
     result = '\n\n'.join(kept).strip()
     result = re.sub(r'```[\s\S]*?```', _drop_reasoning_fence, result)
     result = re.sub(r'\n{3,}', '\n\n', result).strip()
-
-    # Если фильтр съел почти всё — не оставляем пользователя с пустотой.
-    # Пустой результат опасен вдвойне: reply_text("") падает в Telegram.
-    if not result or (len(result) < 10 and len(text) > 50):
-        return text
-
     return result
 
 
@@ -408,7 +506,7 @@ async def get_llm_response(
             return None
         msg = choices[0].get("message", {})
         content = msg.get("content")
-        if not content or not isinstance(content, str):
+        if not content or not isinstance(content, str) or not content.strip():
             return None
         return content
 
@@ -416,14 +514,20 @@ async def get_llm_response(
         data = resp.json()
         content = _extract_content(data)
         if not content:
-            # У reasoning-моделей content пуст, а полезный текст лежит рядом
-            # в поле рассуждения. Раньше эта ветка была мёртвой (`if not content`
-            # стояло внутри `if content:`), и такие ответы отбрасывались.
-            content = extract_reasoning(data)
-        if not content:
-            logger.warning(f"Нет content в ответе модели: {str(data)[:300]}")
+            # reasoning — внутренний монолог модели, а не ответ. Раньше он
+            # подставлялся вместо пустого content, и в чат/канал уходило
+            # «Here's a thinking process: ...». Теперь это сбой модели:
+            # сработает следующий фолбэк или честная ошибка.
+            if extract_reasoning(data):
+                logger.warning("Модель вернула только рассуждения без ответа")
+            else:
+                logger.warning(f"Нет content в ответе модели: {str(data)[:300]}")
             return None
-        return strip_reasoning(content)
+        cleaned = strip_reasoning(content)
+        if not cleaned or looks_like_reasoning(cleaned):
+            logger.warning("Ответ модели состоит из рассуждений — отклонён")
+            return None
+        return cleaned
 
     async def _try_models(primary: str, imgs: list[str] | None = None) -> str | None:
         # Цепочка БЕЗ primary: сюда попадаем только после того, как основная
