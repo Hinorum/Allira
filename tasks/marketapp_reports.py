@@ -66,6 +66,12 @@ LINKAGE_REPORT_BUDGET = 120
 # Отчётный прогон не должен держать пользователя дольше пары минут, даже
 # если API отвечает медленно и страницы уходят в ретраи.
 LINKAGE_REPORT_SECONDS = 180
+# Длинный прогон (до 20 минут) обогащает платежи порциями, а не только в
+# конце: иначе во время первого догона после деплоя отчёты полчаса видели
+# пустую привязку, хотя свежие страницы ленты уже прочитаны.
+LINKAGE_FLUSH_PAGES = 25
+LINKAGE_FLUSH_RECORDS = 50
+LINKAGE_FLUSH_SECONDS = 20
 # Страховка инкрементального чтения: заново перечитываем сутки сверху —
 # вдруг новые записи в их ленте встают не строго сверху.
 LINKAGE_REREAD_S = 86400
@@ -979,6 +985,10 @@ async def _collect_rent_events(api_token: str, wallet: str,
     pages_read = 0
     dropped = {"no_wallet": 0, "no_price": 0}
     stops: dict[str, str] = {}
+    matched_total = 0
+    flushed = 0
+    last_flush_pages = 0
+    last_flush = time.monotonic()
     report_run = page_budget is not None
     budget = LINKAGE_RUN_BUDGET if page_budget is None else max(int(page_budget), 1)
     seconds = LINKAGE_REPORT_SECONDS if report_run else LINKAGE_RUN_SECONDS
@@ -1000,6 +1010,37 @@ async def _collect_rent_events(api_token: str, wallet: str,
                        api_keys=[], direction=direction,
                        pages=0, dropped=dropped, stops=stops, feed={})
         return 0
+
+    async def _flush_enrich(force: bool = False) -> int:
+        """Обогатить уже собранные записи, не дожидаясь конца прогона.
+
+        Длинный догон идёт до 20 минут; без промежуточных сбросов отчёты
+        всё это время не видели привязанных подарков. Порция ограничена
+        по числу записей, страниц и времени, чтобы не копить хвост.
+        """
+        nonlocal matched_total, flushed, last_flush_pages, last_flush
+        if len(collected) <= flushed:
+            return 0
+        if not force:
+            ready = (
+                len(collected) - flushed >= LINKAGE_FLUSH_RECORDS
+                or pages_read - last_flush_pages >= LINKAGE_FLUSH_PAGES
+                or time.monotonic() - last_flush >= LINKAGE_FLUSH_SECONDS
+            )
+            if not ready:
+                return 0
+        batch = collected[flushed:]
+        enriched_batch = await enrich_blockchain_events(batch, wallet)
+        flushed = len(collected)
+        matched_total += int(enriched_batch or 0)
+        last_flush_pages = pages_read
+        last_flush = time.monotonic()
+        if enriched_batch:
+            logger.info(
+                f"marketapp: промежуточно привязано {enriched_batch} "
+                f"(всего {matched_total} на {flushed} записей)"
+            )
+        return int(enriched_batch or 0)
 
     # Границы чтения по категориям: top_ts — ts самой новой записи прошлого
     # прогона (глубже уже прочитано), depth_ts — как глубоко дошли вообще,
@@ -1206,6 +1247,8 @@ async def _collect_rent_events(api_token: str, wallet: str,
                 }
                 collected.append(record)
 
+            await _flush_enrich()
+
             if hit_window_boundary:
                 logger.info(
                     f"marketapp: {category}/history — история ушла старее блокчейн-границы "
@@ -1283,21 +1326,21 @@ async def _collect_rent_events(api_token: str, wallet: str,
             feed[category] = new_state
 
     await set_linkage_feed(wallet, feed)
+    if len(collected) > flushed:
+        await _flush_enrich(force=True)
     logger.info(f"marketapp: собрано записей по кошельку: {len(collected)} по категориям={by_cat}")
-    record_linkage(collected=len(collected), matched=0, categories=by_cat,
+    record_linkage(collected=len(collected), matched=matched_total, categories=by_cat,
                    api_keys=api_keys, direction=direction,
                    pages=pages_read, dropped=dropped, stops=stops, feed=feed)
     if not collected:
         return 0
-
-    enriched = await enrich_blockchain_events(collected, wallet)
-    record_linkage(collected=len(collected), matched=enriched, categories=by_cat,
-                   api_keys=api_keys, direction=direction,
-                   pages=pages_read, dropped=dropped, stops=stops, feed=feed)
-    logger.info(f"marketapp: enrich совпадений с блокчейн-событиями: {enriched} из {len(collected)}")
-    if enriched:
-        logger.info(f"Дополнено метаданными из Marketapp: {enriched}")
-    return enriched
+    logger.info(
+        f"marketapp: enrich совпадений с блокчейн-событиями: "
+        f"{matched_total} из {len(collected)}"
+    )
+    if matched_total:
+        logger.info(f"Дополнено метаданными из Marketapp: {matched_total}")
+    return matched_total
 
 
 async def sync_rent_events_job(context: ContextTypes.DEFAULT_TYPE):

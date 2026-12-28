@@ -195,17 +195,31 @@ async def _rent_sync_task(bot, chat_id: int, wallet: str, api_token: str, is_own
 async def _run_rent_sync(bot, chat_id: int, wallet: str, api_token: str, is_owner: bool):
     api_saved = 0
     blockchain_saved = 0
+    api_busy = False
+    api_failed = False
 
     await bot.send_message(chat_id, "Сканирую полную историю из блокчейна...")
     blockchain_saved = await sync_rent_from_blockchain(wallet, max_pages=MAX_SYNC_PAGES, from_scratch=True)
     logger.info(f"/marketapprent: блокчейн-синк завершён, сохранено={blockchain_saved}")
 
     if api_token and is_owner:
-        await bot.send_message(chat_id, "Дополняю метаданными из Marketapp...")
-        try:
-            api_saved = await collect_rent_events(api_token, wallet)
-        except Exception as e:
-            logger.error(f"Marketapp API дополнение: {e}", exc_info=True)
+        if LINKAGE_BUSY["running"]:
+            # Фоновая джоба уже читает ленту и обогащает порции платежей.
+            # Второй прогон затёр бы её курсор, поэтому не дублируем и
+            # честно говорим, что привязка идёт в фоне.
+            api_busy = True
+            await bot.send_message(
+                chat_id,
+                "Привязка Marketapp уже догоняет историю в фоне — соберу отчёт "
+                "по текущей базе, метаданные подтянутся по мере догона.",
+            )
+        else:
+            await bot.send_message(chat_id, "Дополняю метаданными из Marketapp...")
+            try:
+                api_saved = await collect_rent_events(api_token, wallet)
+            except Exception as e:
+                api_failed = True
+                logger.error(f"Marketapp API дополнение: {e}", exc_info=True)
 
     events = _dedupe_events(await get_all_rent_events(wallet))
     sorted_events = sorted(events, key=lambda e: e["ts"], reverse=True)
@@ -216,6 +230,7 @@ async def _run_rent_sync(bot, chat_id: int, wallet: str, api_token: str, is_owne
     month_ts = now_ts - 2592000
 
     total_ops = len(sorted_events)
+    linked_ops = _count_linked(sorted_events)
     day_income = _total_nano(sorted_events, day_ts) / 1_000_000_000
     week_income = _total_nano(sorted_events, week_ts) / 1_000_000_000
     month_income = _total_nano(sorted_events, month_ts) / 1_000_000_000
@@ -240,14 +255,26 @@ async def _run_rent_sync(bot, chat_id: int, wallet: str, api_token: str, is_owne
         f"\nПериод сбора: {period_text}",
         f"Операций в базе: <b>{total_ops}</b>",
     ]
+    if sorted_events:
+        lines.append(
+            f"Привязано к подаркам: <b>{linked_ops}</b> из <b>{total_ops}</b>"
+        )
 
-    if api_saved or blockchain_saved:
+    if api_saved or blockchain_saved or api_busy:
         parts = []
         if blockchain_saved:
             parts.append(f"блокчейн: +{blockchain_saved} платежей")
         if api_saved:
-            parts.append(f"метаданные Marketapp: {api_saved}")
+            parts.append(f"привязано к подаркам: +{api_saved}")
+        if api_busy:
+            parts.append("привязка Marketapp ещё идёт в фоне")
         lines.append("Сохранено: " + ", ".join(parts))
+    elif LINKAGE_BUSY["running"]:
+        lines.append("Сохранено: новых записей нет; привязка Marketapp ещё идёт в фоне")
+    elif api_failed:
+        lines.append("Сохранено: новых записей нет; Marketapp сейчас не ответил")
+    elif sorted_events:
+        lines.append("Сохранено: новых записей нет")
     else:
         lines.append("Сохранено: ничего (оба источника не вернули данные)")
 
@@ -511,6 +538,11 @@ def _no_linkage_reason(api_token: str) -> str:
     """Почему платежи нельзя разложить по подаркам — для сообщения юзеру."""
     if not api_token:
         return "не задан MARKETAPP_API_KEY"
+    if LINKAGE_BUSY["running"]:
+        return (
+            "фоновая привязка Marketapp ещё идёт — история ленты догоняется, "
+            "попробуй отчёт через несколько минут"
+        )
     return "Marketapp не вернул совпадений по этому кошельку (подробности в логах Render)"
 
 
@@ -690,10 +722,17 @@ async def _run_gifts_report(bot, chat_id: int, wallet: str, api_token: str, is_o
     total_ton = _format_ton(_nano_to_ton(str(total_nano)))
 
     if not per_gift:
+        no_link_reason = _no_linkage_reason(api_token)
+        if api_token and not LINKAGE_BUSY["running"] \
+                and not await _linkage_covered(wallet):
+            no_link_reason = (
+                "история Marketapp ещё не дочитана до старых платежей — "
+                "привязка продолжится при следующих запусках"
+            )
         await bot.send_message(
             chat_id,
             f"Общий доход: <b>{total_ton} TON</b> ({len(events)} событий)\n\n"
-            f"Причина: {_no_linkage_reason(api_token)}.\n"
+            f"Причина: {no_link_reason}.\n"
             "Платежи не привязаны к конкретным подаркам — разложить доход по ним нельзя, "
             "суммы по кошельку смотри в /marketapprent.",
             parse_mode="HTML",

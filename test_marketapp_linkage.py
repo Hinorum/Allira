@@ -226,6 +226,9 @@ async def test_collect_boundaries():
         "set_linkage_feed": mr.set_linkage_feed,
         "enrich_blockchain_events": mr.enrich_blockchain_events,
         "sleep": mr.asyncio.sleep,
+        "LINKAGE_FLUSH_PAGES": mr.LINKAGE_FLUSH_PAGES,
+        "LINKAGE_FLUSH_RECORDS": mr.LINKAGE_FLUSH_RECORDS,
+        "LINKAGE_FLUSH_SECONDS": mr.LINKAGE_FLUSH_SECONDS,
     }
     original_busy = mr.LINKAGE_BUSY["running"]
     try:
@@ -481,6 +484,58 @@ async def test_collect_boundaries():
         check(state.get("top_ts") == prev_top,
               "top_ts не откатился к более старой записи", str(state))
 
+        # --- 3g. Длинный прогон обогащает порции до конца чтения ленты.
+        feed_saved.clear()
+        fetched.clear()
+        enriched.clear()
+        mr.LINKAGE_FLUSH_PAGES = 1
+        mr.LINKAGE_FLUSH_RECORDS = 50
+        order = []
+
+        async def fake_get_feed_deep(wallet):
+            return {
+                "gifts": {
+                    "top_ts": 0,
+                    "depth_ts": 0,
+                    "deep_cursor": "start",
+                    "done": False,
+                    "hits": 1,
+                }
+            }
+
+        async def fake_fetch_two(api_token, category, limit=None, cursor=None):
+            order.append(f"fetch:{cursor}")
+            fetched.append(cursor)
+            if cursor == "start":
+                return (
+                    [rent_item(prev_top + 10, "1000000000", name="p1",
+                               tx_hash="h-p1")],
+                    "c1",
+                )
+            return (
+                [rent_item(prev_top + 20, "1000000000", name="p2",
+                           tx_hash="h-p2")],
+                None,
+            )
+
+        async def fake_enrich_order(events, wallet=""):
+            order.append("enrich:" + ",".join(e.get("name", "") for e in events))
+            enriched.extend(events)
+            return len(events)
+
+        mr.get_all_rent_events = fake_get_known
+        mr.get_linkage_feed = fake_get_feed_deep
+        mr.fetch_rent_history = fake_fetch_two
+        mr.enrich_blockchain_events = fake_enrich_order
+
+        result = await mr.collect_rent_events("token", WALLET)
+        check(result == 2, "итог привязки посчитан по всем порциям", str(result))
+        check(order.index("enrich:p1") < order.index("fetch:c1"),
+              "первая порция привязана до чтения следующей страницы",
+              str(order))
+        check([e.get("name") for e in enriched] == ["p1", "p2"],
+              "обе порции дошли до обогащения", str(enriched))
+
         # --- 3d. Флаг занятости и сброс при ошибке.
         mr.LINKAGE_BUSY["running"] = True
         fetched.clear()
@@ -517,6 +572,9 @@ async def test_collect_boundaries():
         mr.set_linkage_feed = orig["set_linkage_feed"]
         mr.enrich_blockchain_events = orig["enrich_blockchain_events"]
         mr.asyncio.sleep = orig["sleep"]
+        mr.LINKAGE_FLUSH_PAGES = orig["LINKAGE_FLUSH_PAGES"]
+        mr.LINKAGE_FLUSH_RECORDS = orig["LINKAGE_FLUSH_RECORDS"]
+        mr.LINKAGE_FLUSH_SECONDS = orig["LINKAGE_FLUSH_SECONDS"]
         mr.LINKAGE_BUSY["running"] = original_busy
 
 
@@ -730,6 +788,115 @@ async def test_gifts_report_format():
         wcmd._ensure_rent_data = original_ensure
 
 
+async def test_linkage_messages():
+    print("6. Сообщения о привязке честно показывают её состояние")
+    import handlers.wallet_command as wcmd
+    import tasks.marketapp_reports as mr
+
+    orig = {
+        "sync_rent_from_blockchain": wcmd.sync_rent_from_blockchain,
+        "get_all_rent_events": wcmd.get_all_rent_events,
+        "collect_rent_events": wcmd.collect_rent_events,
+        "send_rent_history": wcmd.send_rent_history,
+        "get_client": wcmd.get_client,
+        "_ensure_rent_data": wcmd._ensure_rent_data,
+        "_linkage_covered": wcmd._linkage_covered,
+    }
+    original_busy = mr.LINKAGE_BUSY["running"]
+    unlinked_event = {
+        "ts": 1_760_000_000,
+        "src": SENDER,
+        "dst": WALLET,
+        "price_nano": "1000000000",
+        "tx_hash": "msg-1",
+        "nft_address": "",
+        "nft_name": "",
+    }
+
+    async def fake_sync(*args, **kwargs):
+        return 0
+
+    async def fake_get(wallet):
+        return [dict(unlinked_event)]
+
+    async def fake_history(*args, **kwargs):
+        return None
+
+    async def fake_no_client():
+        raise RuntimeError("сеть не нужна в тесте")
+
+    async def fake_collect_zero(api_token, wallet, page_budget=None):
+        return 0
+
+    try:
+        wcmd.sync_rent_from_blockchain = fake_sync
+        wcmd.get_all_rent_events = fake_get
+        wcmd.send_rent_history = fake_history
+        wcmd.get_client = fake_no_client
+
+        # 6a. Фоновая привязка уже идёт: не врём, что источники пусты.
+        mr.LINKAGE_BUSY["running"] = True
+        bot = FakeBot()
+        await wcmd._run_rent_sync(bot, 1, WALLET, "token", True)
+        report = bot.messages[-1]
+        check("оба источника не вернули данные" not in report,
+              "при занятой привязке нет сообщения о пустых источниках", report)
+        check("Привязано к подаркам: <b>0</b> из <b>1</b>" in report,
+              "в отчёте видно, сколько платежей привязано", report)
+        check("привязка Marketapp ещё идёт в фоне" in report,
+              "отчёт говорит, что привязка идёт в фоне", report)
+        check(any("уже догоняет историю в фоне" in m for m in bot.messages),
+              "пользователь предупреждён о фоновой привязке",
+              str(bot.messages))
+        reason_busy = wcmd._no_linkage_reason("token")
+        check("фоновая привязка" in reason_busy
+              and "Marketapp не вернул" not in reason_busy,
+              "причина без привязки учитывает фоновый прогон", reason_busy)
+
+        # 6b. Привязка отработала, но новых записей нет: база не «пустая».
+        mr.LINKAGE_BUSY["running"] = False
+        wcmd.collect_rent_events = fake_collect_zero
+        bot = FakeBot()
+        await wcmd._run_rent_sync(bot, 2, WALLET, "token", True)
+        report = bot.messages[-1]
+        check("оба источника не вернули данные" not in report,
+              "при существующей базе нет сообщения о пустых источниках",
+              report)
+        check("Сохранено: новых записей нет" in report,
+              "отчёт показывает отсутствие новых записей", report)
+
+        # 6c. /marketappgifts без привязки: различаем «идёт» и «не дочитано».
+        async def fake_ensure(bot, chat_id, wallet, api_token, is_owner):
+            return [dict(unlinked_event)]
+
+        async def fake_covered_false(wallet):
+            return False
+
+        wcmd._ensure_rent_data = fake_ensure
+        wcmd._linkage_covered = fake_covered_false
+
+        mr.LINKAGE_BUSY["running"] = True
+        bot = FakeBot()
+        await wcmd._run_gifts_report(bot, 3, WALLET, "token", True)
+        text = "\n".join(bot.messages)
+        check("фоновая привязка" in text
+              and "Marketapp не вернул совпадений" not in text,
+              "отчёт по подаркам при фоновой привязке не обвиняет Marketapp",
+              text)
+
+        mr.LINKAGE_BUSY["running"] = False
+        bot = FakeBot()
+        await wcmd._run_gifts_report(bot, 4, WALLET, "token", True)
+        text = "\n".join(bot.messages)
+        check("история Marketapp ещё не дочитана" in text
+              and "Marketapp не вернул совпадений" not in text,
+              "отчёт по подаркам различает недогнанную историю", text)
+    finally:
+        for name, value in orig.items():
+            setattr(wcmd, name, value)
+        mr.LINKAGE_BUSY["running"] = original_busy
+
+
 async def main() -> int:
     print("=" * 60)
     print("Тест привязки Marketapp и отчёта по подаркам")
@@ -740,6 +907,7 @@ async def main() -> int:
     await test_collect_boundaries()
     test_db_matching()
     await test_gifts_report_format()
+    await test_linkage_messages()
 
     print()
     if FAILURES:
