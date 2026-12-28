@@ -977,7 +977,18 @@ def _canonical_tx_hash(tx_hash: str) -> str:
     return h.lower()
 
 
-def _sync_find_rent_event(conn, ts: int, src: str, dst: str, wallet: str = ""):
+def _sync_find_rent_event(conn, ts: int, src: str, dst: str, wallet: str = "",
+                          nft_address: str = ""):
+    """Найти блокчейн-платёж под запись Marketapp по ts±300 и src/dst.
+
+    Раньше выборка была `LIMIT 1` без порядка: при нескольких платежах
+    одного отправителя в пятиминутном окне всегда возвращалась одна и та же
+    строка. Вторая запись Marketapp перезаписывала её (или обновляла уже
+    привязанную), а соседний платёж навсегда оставался без подарка.
+    Теперь предпочтение — строке с тем же подарком или ещё не привязанной,
+    затем ближайшей по времени. Если задан подарок, чужие привязки не
+    трогаем: запись не должна перекрашивать уже привязанный платёж.
+    """
     norm_src = _normalize_addr(src)
     norm_dst = _normalize_addr(dst)
     try:
@@ -986,13 +997,36 @@ def _sync_find_rent_event(conn, ts: int, src: str, dst: str, wallet: str = ""):
         ts = 0
     if ts > 10_000_000_000:  # миллисекунды -> секунды
         ts //= 1000
-    row = conn.execute(
-        "SELECT id, wallet, price_nano FROM marketapp_rent_events "
-        "WHERE ts BETWEEN ? AND ? AND src=? AND dst=? LIMIT 1",
+    rows = conn.execute(
+        "SELECT id, wallet, price_nano, nft_address, ts FROM marketapp_rent_events "
+        "WHERE ts BETWEEN ? AND ? AND src=? AND dst=?",
         (ts - 300, ts + 300, norm_src, norm_dst)
-    ).fetchone()
-    if row is None:
+    ).fetchall()
+    if not rows:
         return None
+    norm_nft = (nft_address or "").strip()
+    if norm_nft:
+        # Строки, привязанные к другому подарку, не кандидаты: иначе новая
+        # запись перезаписала бы чужую привязку вместо свободного платежа.
+        allowed = [
+            r for r in rows
+            if not (r["nft_address"] or "").strip()
+            or (r["nft_address"] or "").strip() == norm_nft
+        ]
+        if not allowed:
+            return None
+        rows = allowed
+
+    def _rank(row):
+        linked = (row["nft_address"] or "").strip()
+        same_or_free = 0 if (not linked or linked == norm_nft) else 1
+        try:
+            row_ts = int(row["ts"] or 0)
+        except (TypeError, ValueError):
+            row_ts = 0
+        return (same_or_free, abs(row_ts - ts), int(row["id"]))
+
+    row = min(rows, key=_rank)
     norm_wallet = _normalize_addr(wallet)
     if row["wallet"] != norm_wallet:
         conn.execute(
@@ -1017,34 +1051,44 @@ def _sync_enrich_blockchain_event(conn, event: dict, wallet: str = "") -> int:
     if ts > 10_000_000_000:  # миллисекунды -> секунды
         ts //= 1000
     price = int(float(event.get("price_nano") or 0))
+    nft_address = (event.get("address") or "").strip()
+
+    def _same_or_free(row) -> bool:
+        linked = (row["nft_address"] or "").strip()
+        return not linked or not nft_address or linked == nft_address
 
     existing = None
     path = ""
     if canon_hash:
-        existing = conn.execute(
-            "SELECT id, price_nano FROM marketapp_rent_events WHERE tx_hash=? LIMIT 1",
+        rows = conn.execute(
+            "SELECT id, price_nano, nft_address, ts FROM marketapp_rent_events "
+            "WHERE tx_hash=?",
             (canon_hash,),
-        ).fetchone()
-        if existing is not None:
+        ).fetchall()
+        if rows:
+            # По хешу транзакция одна; если строк несколько (дубли) —
+            # выбираем ту, что уже относится к этому подарку или свободна.
+            preferred = [r for r in rows if _same_or_free(r)] or rows
+            existing = preferred[0]
             path = "hash"
     if existing is None:
-        existing = _sync_find_rent_event(conn, ts, src, dst, wallet)
+        existing = _sync_find_rent_event(
+            conn, ts, src, dst, wallet, nft_address=nft_address
+        )
         if existing is not None:
             path = "exact"
     # У Marketapp src/dst записаны с другой стороны (в /health это видно:
     # direction = out, то есть в их записи мы — отправитель). Сверяем и
     # перевёрнутую пару: это то же точное совпадение, а не подбор по цене.
     if existing is None:
-        existing = _sync_find_rent_event(conn, ts, dst, src, wallet)
+        existing = _sync_find_rent_event(
+            conn, ts, dst, src, wallet, nft_address=nft_address
+        )
         if existing is not None:
             path = "exact"
 
     # Робастный матч: ts-окно + цена с допуском + кошелёк в src|dst
     if existing is None and ts:
-        # В условии ЧЕТЫРЕ плейсхолдера: wallet нужен и для src, и для dst.
-        # Раньше здесь передавалось 3 параметра, и первый же непрошедший по
-        # hash платёж ронял ProgrammingError, убивая весь батч привязки —
-        # отсюда «нет данных по топу» при живых 252 платежах в базе.
         norm_wallet = _normalize_addr(wallet)
         if price > 0:
             # Окно сужаем от ±300 секунд к ±2 часам: запись Marketapp и
@@ -1054,21 +1098,32 @@ def _sync_enrich_blockchain_event(conn, event: dict, wallet: str = "") -> int:
             # могло приписать платёж соседнему по цене переводу.
             for window, label in ((300, "price_tight"), (7200, "price")):
                 rows = conn.execute(
-                    "SELECT id, src, dst, price_nano FROM marketapp_rent_events "
+                    "SELECT id, src, dst, price_nano, nft_address, ts "
+                    "FROM marketapp_rent_events "
                     "WHERE (src=? OR dst=?) AND ts BETWEEN ? AND ?",
                     (norm_wallet, norm_wallet, ts - window, ts + window),
                 ).fetchall()
                 candidates = []
                 for r in rows:
+                    if not _same_or_free(r):
+                        continue
                     row_price = int(float(r["price_nano"] or 0))
                     if row_price > 0:
                         diff = abs(row_price - price)
                         if diff / max(row_price, price, 1) < 0.05:
                             candidates.append(r)
                 if candidates:
+                    # Ближайший по времени платёж важнее совпадения цены:
+                    # повторное чтение той же записи ленты находит ту же
+                    # строку, а соседний платёж — свою свободную.
                     existing = min(
                         candidates,
-                        key=lambda r: abs(int(float(r["price_nano"] or 0)) - price),
+                        key=lambda r: (
+                            abs(int(float(r["ts"] or 0)) - ts),
+                            abs(int(float(r["price_nano"] or 0)) - price),
+                            0 if not (r["nft_address"] or "").strip() else 1,
+                            int(r["id"]),
+                        ),
                     )
                     path = label
                     break
@@ -1087,6 +1142,9 @@ def _sync_enrich_blockchain_event(conn, event: dict, wallet: str = "") -> int:
         stored_price = str(existing["price_nano"] or "")
     price_value = stored_price if stored_price not in ("", "0", "0.0") \
         else str(event.get("price_nano", "0"))
+    stored_nft = ""
+    if "nft_address" in existing.keys():
+        stored_nft = (existing["nft_address"] or "").strip()
 
     conn.execute("""
         UPDATE marketapp_rent_events
@@ -1095,7 +1153,7 @@ def _sync_enrich_blockchain_event(conn, event: dict, wallet: str = "") -> int:
         WHERE id=?
     """, (
         event.get("category", ""),
-        event.get("address", ""),
+        nft_address or stored_nft,
         event.get("name", ""),
         event.get("collection_address", ""),
         price_value,

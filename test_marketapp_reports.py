@@ -156,7 +156,13 @@ async def main() -> int:
     original_collect = wcmd.collect_rent_events
     original_enrich = wcmd._enrich_by_price
     original_sync = wcmd.sync_rent_from_blockchain
+    original_covered = wcmd._linkage_covered
     original_busy = wcmd.LINKAGE_BUSY["running"]
+
+    async def fake_covered(wallet):
+        return True
+
+    wcmd._linkage_covered = fake_covered
 
     rows: list[dict] = [_event(1_750_000_000)]
     collect_calls: list[tuple] = []
@@ -254,6 +260,7 @@ async def main() -> int:
         wcmd.collect_rent_events = original_collect
         wcmd._enrich_by_price = original_enrich
         wcmd.sync_rent_from_blockchain = original_sync
+        wcmd._linkage_covered = original_covered
         wcmd.LINKAGE_BUSY["running"] = original_busy
 
     # ------------------------------------- 3. причина без привязки

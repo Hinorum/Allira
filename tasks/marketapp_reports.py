@@ -43,21 +43,29 @@ def is_rent_comment(comment: str | None) -> bool:
         return False
     return not any(marker in text for marker in NON_RENT_COMMENTS)
 MAX_PAGE_RETRIES = 3
-# Потолок страниц на одну категорию за прогон: лента Marketapp общая,
-# платформенная — чтобы дойти до старта окна блокчейна, нужно ~450 страниц.
+# Потолок страниц на одну категорию для бытовых чтений (доход за период).
+# Для ленты привязки окно годовой истории больше — свой потолок ниже.
 MAX_HISTORY_PAGES = 1000
-# Общий бюджет страниц на весь прогон привязки (≈25 мин при паузе 1.5 с —
-# проверка в test_budget): держит джобу внутри её интервала (30 мин).
-# Прогон, остановленный по бюджету, границу «непрочитанного» не двигает —
-# глубина догоняется дальше.
-LINKAGE_RUN_BUDGET = 1000
+LINKAGE_MAX_PAGES_PER_PHASE = 5000
+# Общий бюджет страниц на весь прогон привязки. Реальный ограничитель —
+# LINKAGE_RUN_SECONDS: читаем, пока укладываемся в окно до следующего запуска
+# джобы (раз в 30 минут). Остановка по бюджету/времени сохраняет курсор,
+# поэтому глубина продолжается со следующего прогона.
+LINKAGE_RUN_BUDGET = 3000
+# 20 минут на прогон: остальное — запас на сетевые ретраи и enrich, чтобы
+# джоба не перекрывала свой следующий запуск.
+LINKAGE_RUN_SECONDS = 20 * 60
 # Идёт ли прогон привязки: и джоба, и отчёт пишут состояние чтения ленты
 # (курсор/границы) — параллельные читатели затёрли бы прогресс друг друга
-# и удвоили бы нагрузку на API. Отчёт при занятости привязку пропускает.
+# и удвоили бы нагрузку на API. Флаг ставит сам collect_rent_events.
 LINKAGE_BUSY = {"running": False}
-# Сколько страниц разрешено читать отчёту, когда привязки ещё нет вовсе:
-# раньше отчёт упирался в полное чтение ленты (~20 мин ожидания).
-LINKAGE_REPORT_BUDGET = 60
+# Сколько страниц разрешено читать отчёту при наличии непривязанных
+# платежей: отчёт не ждёт полного догона истории, но за каждый вызов
+# продвигает глубину и подхватывает свежие записи.
+LINKAGE_REPORT_BUDGET = 120
+# Отчётный прогон не должен держать пользователя дольше пары минут, даже
+# если API отвечает медленно и страницы уходят в ретраи.
+LINKAGE_REPORT_SECONDS = 180
 # Страховка инкрементального чтения: заново перечитываем сутки сверху —
 # вдруг новые записи в их ленте встают не строго сверху.
 LINKAGE_REREAD_S = 86400
@@ -90,9 +98,10 @@ TONAPI_PAGE_LIMIT = 100
 # TON Center 500 принял — страниц впятеро меньше, проверено на проде.
 TONCENTER_PAGE_LIMIT = 500
 # Пэйсинг чтения ленты Marketapp: их API ни разу не вернул 429, поэтому
-# стартуем с 1.5с (было 3с), а на ошибке пауза удваивается до 8с — темп
-# падает только тогда, когда есть с чем осторожничать.
-LINKAGE_PAGE_DELAY = 1.5
+# стартуем с 0.5с (было 3с → 1.5с), а на ошибке пауза удваивается до 8с —
+# темп падает только тогда, когда есть с чем осторожничать. Годовая история
+# — это тысячи страниц общей ленты, и догон не должен занимать сутки.
+LINKAGE_PAGE_DELAY = 0.5
 LINKAGE_PAGE_DELAY_MAX = 8.0
 # Лимит одной страницы их ленты: их потолок — 100 (500 отклоняется 422
 # и уходил в http_error при каждом старте). Автооткат в fetch_rent_history
@@ -239,6 +248,17 @@ def _format_ton(value: float) -> str:
 
 def _nano_to_ton(nano: str) -> float:
     return int(nano) / 1_000_000_000
+
+
+def _marketapp_ts(value) -> int:
+    """ts записи Marketapp в секундах (API иногда отдаёт миллисекунды)."""
+    try:
+        ts = int(float(value or 0))
+    except (TypeError, ValueError):
+        return 0
+    if ts > 10_000_000_000:
+        ts //= 1000
+    return ts
 
 
 def _ts_now() -> int:
@@ -874,7 +894,7 @@ async def fetch_income_for_period(api_token: str, since_ts: int, wallet: str = "
                 break
             stop = False
             for item in items:
-                ts = item.get("ts", 0)
+                ts = _marketapp_ts(item.get("ts", 0))
                 if ts < since_ts:
                     stop = True
                     break
@@ -914,6 +934,25 @@ async def fetch_my_rented(api_token: str) -> list | None:
 
 async def collect_rent_events(api_token: str, wallet: str,
                               page_budget: int | None = None) -> int:
+    """Публичный вход привязки: один прогон за раз.
+
+    Джоба, отчёт и /marketapprent пишут одно состояние чтения ленты
+    (курсор/границы). Второй параллельный читатель затёр бы прогресс
+    первого и удвоил нагрузку на API, поэтому флаг ставится здесь, а не
+    только в фоновой джобе.
+    """
+    if LINKAGE_BUSY["running"]:
+        logger.info("marketapp: прогон привязки уже идёт — пропускаю")
+        return 0
+    LINKAGE_BUSY["running"] = True
+    try:
+        return await _collect_rent_events(api_token, wallet, page_budget)
+    finally:
+        LINKAGE_BUSY["running"] = False
+
+
+async def _collect_rent_events(api_token: str, wallet: str,
+                               page_budget: int | None = None) -> int:
     """Читает ленту истории Marketapp и привязывает записи к платежам.
 
     Их лента общая, платформенная (~100 записей на страницу и ~38 страниц
@@ -940,7 +979,10 @@ async def collect_rent_events(api_token: str, wallet: str,
     pages_read = 0
     dropped = {"no_wallet": 0, "no_price": 0}
     stops: dict[str, str] = {}
+    report_run = page_budget is not None
     budget = LINKAGE_RUN_BUDGET if page_budget is None else max(int(page_budget), 1)
+    seconds = LINKAGE_REPORT_SECONDS if report_run else LINKAGE_RUN_SECONDS
+    deadline = time.monotonic() + max(float(seconds), 1.0)
 
     known = await get_all_rent_events(wallet)
     min_ts = min((int(e.get("ts", 0) or 0) for e in known), default=0)
@@ -965,6 +1007,22 @@ async def collect_rent_events(api_token: str, wallet: str,
     feed = await get_linkage_feed(wallet)
     window_start = min_ts - 604800  # за 7 дней до самого старого платежа
 
+    def _reopen_deep(st: dict) -> bool:
+        """Пора ли снова читать вглубь, хотя прошлый прогон закрыл окно.
+
+        Окно блокчейна может расшириться назад: полный скан догоняет
+        старую историю уже после того, как лента дошла до прежнего min_ts.
+        Признак покрытия — depth_ts <= window_start (при остановке по
+        границе окна depth_ts фиксируется на window_start). Исчерпанная
+        лента (feed_end) перечитыванию не подлежит.
+        """
+        if not st.get("done") or st.get("feed_end"):
+            return False
+        depth = int(st.get("depth_ts", 0) or 0)
+        if not depth:
+            return True
+        return depth > window_start
+
     # Каждая категория читается двумя фазами: (1) свежий верх — до границы
     # прошлого прогона, чтобы новые платежи привязывались сразу; (2) догон
     # глубины — с сохранённого курсора, без которого каждый прогон
@@ -977,11 +1035,12 @@ async def collect_rent_events(api_token: str, wallet: str,
     deeps: list[tuple[str, str | None]] = []
     for category in RENT_CATEGORIES:
         st = feed.get(category) or {}
-        resume = None if st.get("done") else (st.get("deep_cursor") or None)
+        reopen = _reopen_deep(st)
+        resume = None if (st.get("done") and not reopen) else (st.get("deep_cursor") or None)
         # Граница «уже прочитано» безопасна, лишь когда глубину продолжит
         # фаза с курсором (или окно уже добыто): пока возобновления нет,
         # чтение сверху — это и есть весь догон, останавливаться рано.
-        if not resume or int(st.get("top_ts", 0) or 0):
+        if reopen or not resume or int(st.get("top_ts", 0) or 0):
             tops.append((category, None))
         if resume:
             deeps.append((category, resume))
@@ -991,7 +1050,7 @@ async def collect_rent_events(api_token: str, wallet: str,
         if i > 0:
             await asyncio.sleep(5)
         state = feed.get(category) or {}
-        if start_cursor is not None and state.get("done"):
+        if start_cursor is not None and state.get("done") and not _reopen_deep(state):
             # Окно добрано предыдущей фазой этого же прогона.
             by_cat.setdefault(category, 0)
             continue
@@ -999,6 +1058,17 @@ async def collect_rent_events(api_token: str, wallet: str,
             stops[category] = "бюджет страниц исчерпан"
             by_cat.setdefault(category, 0)
             continue
+        if time.monotonic() >= deadline:
+            stops[category] = "лимит времени"
+            by_cat.setdefault(category, 0)
+            continue
+        if _reopen_deep(state):
+            # Прошлый done относился к старому, более узкому окну: снимаем
+            # его локально, иначе incremental/full-скан пропустит глубину.
+            state = dict(state)
+            state.pop("done", None)
+            state.pop("feed_end", None)
+            feed[category] = state
         prev_top = int(state.get("top_ts", 0) or 0)
         incremental = bool(state.get("done"))
         saved_deep = None if incremental else (state.get("deep_cursor") or None)
@@ -1013,6 +1083,8 @@ async def collect_rent_events(api_token: str, wallet: str,
         newest = 0     # самая новая ts — новая граница «непрочитанного»
         deepest = 0    # самая старая прочитанная ts — глубина покрытия
         done = incremental  # True, когда упёрлись в конец ленты или в окно
+        exhausted = bool(state.get("feed_end"))  # конец ленты, а не граница окна
+        window_crossed = False
         stop_reason = ""
         # Проба пустой категории: только для догона глубины и только пока
         # у категории ни одной записи не было (ни раньше, ни в верхней
@@ -1025,9 +1097,12 @@ async def collect_rent_events(api_token: str, wallet: str,
             else:
                 probe_left = max(
                     1, HISTORY_PROBE_ITEMS // max(1, _history_limit["value"]))
-        for page in range(MAX_HISTORY_PAGES):
+        for page in range(LINKAGE_MAX_PAGES_PER_PHASE):
             if budget <= 0:
                 stop_reason = "бюджет страниц исчерпан"
+                break
+            if time.monotonic() >= deadline:
+                stop_reason = "лимит времени"
                 break
             if probe_left is not None and probe_left <= 0:
                 stop_reason = HISTORY_PROBE_STOP
@@ -1040,9 +1115,17 @@ async def collect_rent_events(api_token: str, wallet: str,
             else:
                 page_delay = min(page_delay * 2, LINKAGE_PAGE_DELAY_MAX)
             if not items:
-                if cursor is None or incremental:
-                    # Пусто с верха либо дошли до самого конца ленты.
+                if incremental:
+                    # Верх в инкрементальном режиме мог вернуться пустым и
+                    # из-за сбоя API. Не объявляем ленту исчерпанной
+                    # (feed_end), иначе она навсегда перестанет
+                    # переоткрываться при углублении окна блокчейна.
+                    stop_reason = "нет записей на странице"
+                elif cursor is None:
+                    # Полный скан с верха и сразу пусто — лента кончилась.
                     done = True
+                    exhausted = True
+                    dirty = True
                     stop_reason = "нет записей на странице"
                 else:
                     # Сохранённый курсор не подхватился — читаем с верха,
@@ -1059,34 +1142,19 @@ async def collect_rent_events(api_token: str, wallet: str,
                 probe_left -= 1
             if api_keys is None:
                 api_keys = sorted(items[0].keys())
-            page_ts = [int(ev.get("ts", 0) or 0) for ev in items]
-            oldest = min(page_ts, default=0)
-            newest = max(newest, max(page_ts, default=0))
-            if oldest:
-                deepest = min(deepest, oldest) if deepest else oldest
+            page_ts = [_marketapp_ts(ev.get("ts", 0)) for ev in items]
+            ts_values = [t for t in page_ts if t]
+            oldest = min(ts_values, default=0)
             # 1) Ниже границы прошлого прогона уже всё прочитано (сутки
             #    перечитываем заново — страховка от нестрогой сортировки их
-            #    ленты). Работает только для фазы, стартующей сверху, и
-            #    только когда глубину продолжит фаза с курсором или окно
-            #    уже добыто: иначе это единственный способ дойти вглубь.
-            if (start_from_top and boundary_ok and prev_top
-                    and oldest and oldest <= prev_top - LINKAGE_REREAD_S):
-                logger.info(
-                    f"marketapp: {category}/history — ниже границы прошлого прогона "
-                    f"(oldest={oldest} <= {prev_top - LINKAGE_REREAD_S}), "
-                    f"прочитано страниц: {page + 1}"
-                )
-                stop_reason = "уже прочитано в прошлых прогонах"
-                break
-            # 2) Старше окна блокчейна — глубже листать незачем, окно достигнуто.
-            if window_start and oldest and oldest < window_start:
-                logger.info(
-                    f"marketapp: {category}/history — история ушла старее блокчейн-границы "
-                    f"(oldest={oldest} < window={window_start}), останавливаюсь на странице {page + 1}"
-                )
-                stop_reason = "история старее блокчейна"
-                done = True
-                break
+            #    ленты). Страница может пересекать границу: фильтруем
+            #    записи поштучно, а не выбрасываем страницу целиком —
+            #    иначе новые платежи на той же странице терялись.
+            top_cutoff = None
+            if start_from_top and boundary_ok and prev_top:
+                top_cutoff = prev_top - LINKAGE_REREAD_S
+            hit_top_boundary = False
+            hit_window_boundary = False
             if page == 0:
                 sample = items[0] if items else {}
                 logger.info(
@@ -1096,7 +1164,20 @@ async def collect_rent_events(api_token: str, wallet: str,
                 )
             elif page < 5:
                 logger.info(f"marketapp: {category}/history страница {page + 1} — {len(items)} записей")
-            for item in items:
+            for item, ts in zip(items, page_ts):
+                if top_cutoff is not None and ts and ts <= top_cutoff:
+                    hit_top_boundary = True
+                    continue
+                # 2) Старше окна блокчейна — глубже листать незачем, но
+                #    записи внутри окна на этой же граничной странице нужны.
+                if window_start and ts and ts < window_start:
+                    hit_window_boundary = True
+                    continue
+                if ts:
+                    if not deepest or ts < deepest:
+                        deepest = ts
+                    if ts > newest:
+                        newest = ts
                 src_raw = userfriendly_to_raw(item.get("src", ""))
                 dst_raw = userfriendly_to_raw(item.get("dst", ""))
                 if src_raw != raw_wallet and dst_raw != raw_wallet:
@@ -1118,16 +1199,36 @@ async def collect_rent_events(api_token: str, wallet: str,
                     "collection_address": item.get("collection_address", ""),
                     "is_extend": item.get("is_extend") or False,
                     "duration": int(item.get("duration", 0) or 0),
-                    "ts": int(item.get("ts", 0) or 0),
+                    "ts": ts,
                     "src": item.get("src", ""),
                     "dst": item.get("dst", ""),
                     "price_nano": price_nano,
                 }
                 collected.append(record)
 
+            if hit_window_boundary:
+                logger.info(
+                    f"marketapp: {category}/history — история ушла старее блокчейн-границы "
+                    f"(oldest={oldest} < window={window_start}), останавливаюсь на странице {page + 1}"
+                )
+                stop_reason = "история старее блокчейна"
+                done = True
+                exhausted = False
+                window_crossed = True
+            if hit_top_boundary:
+                logger.info(
+                    f"marketapp: {category}/history — ниже границы прошлого прогона "
+                    f"(oldest={oldest} <= {top_cutoff}), "
+                    f"прочитано страниц: {page + 1}"
+                )
+                stop_reason = "уже прочитано в прошлых прогонах"
+            if hit_window_boundary or hit_top_boundary:
+                break
+
             if not next_cursor:
                 stop_reason = "курсор кончился"
                 done = True
+                exhausted = True
                 break
             cursor = next_cursor
         else:
@@ -1154,7 +1255,9 @@ async def collect_rent_events(api_token: str, wallet: str,
             elif probe_left is not None:
                 new_state["probe_left"] = probe_left
             if start_from_top and newest:
-                new_state["top_ts"] = newest
+                # Перечитывание суток сверху не должно откатывать границу
+                # назад, если новых записей не было.
+                new_state["top_ts"] = max(prev_top, newest)
             if not incremental:
                 if deepest:
                     old_depth = int(new_state.get("depth_ts", 0) or 0)
@@ -1164,8 +1267,19 @@ async def collect_rent_events(api_token: str, wallet: str,
                 # границы — иначе догон начнётся заново с верха.
                 if not start_from_top or not has_deep:
                     new_state["deep_cursor"] = cursor
+            if window_crossed and window_start:
+                # Окно покрыто до границы: фиксируем это в глубине, чтобы
+                # следующий прогон не считал окно недобранным. Если же
+                # блокчейн-скан потом уйдёт старее, window_start сдвинется
+                # назад и _reopen_deep снова откроет догон.
+                old_depth = int(new_state.get("depth_ts", 0) or 0)
+                new_state["depth_ts"] = min(old_depth, window_start) if old_depth else window_start
             if done:
                 new_state["done"] = True
+                new_state["feed_end"] = exhausted
+            else:
+                new_state.pop("done", None)
+                new_state.pop("feed_end", None)
             feed[category] = new_state
 
     await set_linkage_feed(wallet, feed)
@@ -1188,12 +1302,12 @@ async def collect_rent_events(api_token: str, wallet: str,
 
 async def sync_rent_events_job(context: ContextTypes.DEFAULT_TYPE):
     if LINKAGE_BUSY["running"]:
-        # Прошлый прогон ещё идёт (1000 страниц — до ~25 мин): второй
-        # параллельный только удвоит нагрузку и затрёт курсор первого.
-        # Пропускаем — глубина догоняется следующим прогоном.
+        # Прошлый прогон ещё идёт (бюджет страниц/времени держит его внутри
+        # интервала джобы): второй параллельный только удвоит нагрузку и
+        # затрёт курсор первого. Пропускаем — глубина догоняется следующим
+        # прогоном. Флаг ставит сам collect_rent_events.
         logger.info("marketapp: прогон привязки ещё идёт — пропускаю")
         return
-    LINKAGE_BUSY["running"] = True
     try:
         bot_data = context.bot_data
         api_token = bot_data.get("MARKETAPP_API_KEY")
@@ -1207,8 +1321,6 @@ async def sync_rent_events_job(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error(f"Ошибка сбора событий аренды: {e}", exc_info=True)
         record_linkage(error=f"{type(e).__name__}: {e}")
-    finally:
-        LINKAGE_BUSY["running"] = False
 
 
 def format_daily_report(current_profit: float, previous_profit: float | None) -> str:

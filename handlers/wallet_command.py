@@ -16,11 +16,12 @@ from tasks.marketapp_reports import (
     MAX_SYNC_PAGES,
     LINKAGE_REPORT_BUDGET,
     LINKAGE_BUSY,
+    RENT_CATEGORIES,
     MSK,
     MARKETAPP_API_URL,
 )
 from utils.common import escape_html
-from utils.database import get_all_rent_events, get_db
+from utils.database import get_all_rent_events, get_db, get_linkage_feed
 from utils.http_client import get_client
 
 logger = logging.getLogger(__name__)
@@ -106,17 +107,39 @@ async def _resolve_wallet(
 
 
 def _dedupe_events(events: list) -> list:
-    seen = set()
+    """Убрать дубли, не склеивая разные платежи в одну секунду.
+
+    Раньше ключом были (ts, src, dst): два разных перевода от одного
+    отправителя в ту же секунду схлопывались в один, и часть дохода
+    пропадала из отчёта. Основной ключ — tx_hash; составной остаётся
+    только для старых/неполных строк без хеша.
+    """
+    seen_hashes: dict[str, int] = {}
+    seen_other = set()
     unique = []
     for ev in events:
-        key = (
-            int(ev.get("ts", 0) or 0),
-            (ev.get("src") or "").strip().lower(),
-            (ev.get("dst") or "").strip().lower(),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
+        tx_hash = (ev.get("tx_hash") or "").strip().lower()
+        if tx_hash:
+            idx = seen_hashes.get(tx_hash)
+            if idx is not None:
+                # Дубль того же платежа: если одна копия привязана к
+                # подарку, а другая нет — оставляем привязанную.
+                prev = unique[idx]
+                if not (prev.get("nft_address") or "").strip() \
+                        and (ev.get("nft_address") or "").strip():
+                    unique[idx] = ev
+                continue
+            seen_hashes[tx_hash] = len(unique)
+        else:
+            key = (
+                int(ev.get("ts", 0) or 0),
+                (ev.get("src") or "").strip().lower(),
+                (ev.get("dst") or "").strip().lower(),
+                int(ev.get("price_nano", 0) or 0),
+            )
+            if key in seen_other:
+                continue
+            seen_other.add(key)
         unique.append(ev)
     return unique
 
@@ -354,6 +377,36 @@ def _count_linked(events: list) -> int:
     return sum(1 for e in events if (e.get("nft_address") or "").strip())
 
 
+async def _linkage_covered(wallet: str) -> bool:
+    """Дочитана ли лента Marketapp до окна блокчейна по всем категориям.
+
+    Пока глубина истории ещё догоняется, примерка по цене не должна
+    угадывать подарки для старых платежей: лента скоро даст точную
+    привязку, а совпадение по цене может приписать платёж чужому подарку.
+    Исчерпанная проба пустой категории тоже считается покрытием — там
+    записей этого кошелька нет.
+    """
+    try:
+        feed = await get_linkage_feed(wallet)
+    except Exception as e:
+        logger.warning(f"_linkage_covered: не прочитано состояние ленты: {e}")
+        return False
+    if not feed:
+        return False
+    for category in RENT_CATEGORIES:
+        st = feed.get(category) or {}
+        if st.get("done"):
+            continue
+        probe_exhausted = (
+            "probe_left" in st
+            and int(st.get("probe_left") or 0) <= 0
+            and int(st.get("hits", 0) or 0) == 0
+        )
+        if not probe_exhausted:
+            return False
+    return True
+
+
 async def _ensure_rent_data(bot, chat_id: int, wallet: str, api_token: str, is_owner: bool) -> list:
     """События аренды с гарантией, что база заполнена и платежи привязаны к NFT.
 
@@ -390,20 +443,30 @@ async def _ensure_rent_data(bot, chat_id: int, wallet: str, api_token: str, is_o
         if not events:
             return events
 
-    if events and _count_linked(events) == 0 and api_token:
+    unlinked = len(events) - _count_linked(events)
+    if events and unlinked > 0 and api_token:
         # Привязка через ленту Marketapp работает для любого кошелька:
         # лента платформенная, а записи фильтруются по src/dst. Раньше
         # здесь стояло api_token and is_owner, поэтому /marketapptop по
         # чужому адресу не мог разложить доход по подаркам и показывал
         # «привязка доступна только для своего».
+        # Запускаем (и продолжаем) привязку при любом остатке непривязанных,
+        # а не только когда привязано 0: иначе частично разобранная история
+        # застревала навсегда — глубина ленты больше не догонялась.
+        linkage_ran = False
+        matched = 0
         if LINKAGE_BUSY["running"]:
-            logger.info("_ensure_rent_data: прогон привязки идёт — пропускаю")
+            logger.info(
+                f"_ensure_rent_data: прогон привязки идёт — пропускаю "
+                f"(не привязано {unlinked} из {len(events)})"
+            )
         else:
             await bot.send_message(chat_id, "Привязываю платежи к подаркам через Marketapp...")
             try:
                 matched = await collect_rent_events(
                     api_token, wallet, page_budget=LINKAGE_REPORT_BUDGET
                 )
+                linkage_ran = True
                 logger.info(f"_ensure_rent_data: marketapp-привязка, совпало={matched}")
             except Exception as e:
                 logger.error(f"_ensure_rent_data: marketapp-привязка упала: {e}", exc_info=True)
@@ -415,11 +478,18 @@ async def _ensure_rent_data(bot, chat_id: int, wallet: str, api_token: str, is_o
                 )
         events = _dedupe_events(await get_all_rent_events(wallet))
 
-        if events and _count_linked(events) == 0 and is_owner:
-            # Точный матч не сработал — пробуем примерять по цене аренды
-            # (медленный перебор events × nfts × 30 дней, но зато без истории).
-            # Это запасной путь только для своего кошелька: my-rented отдаёт
-            # список аренд владельца API-ключа, а не чужого кошелька.
+        if events and _count_linked(events) < len(events) and is_owner \
+                and linkage_ran and matched == 0 \
+                and not LINKAGE_BUSY["running"] \
+                and await _linkage_covered(wallet):
+            # Часть платежей ещё не привязана, лента уже дочитана до окна,
+            # а точный матч не сработал — примеряем остаток по цене аренды
+            # (медленный перебор events × nfts × 30 дней, но зато без
+            # истории). Это запасной путь только для своего кошелька:
+            # my-rented отдаёт список аренд владельца API-ключа, а не чужого
+            # кошелька. Пока глубина ленты ещё догоняется, не угадываем —
+            # лента даст точную привязку. Строки с заполненным nft_address
+            # не трогаются.
             try:
                 enriched = await _enrich_by_price(api_token, wallet)
                 if enriched:
@@ -500,6 +570,93 @@ async def _gifts_report_task(bot, chat_id: int, wallet: str, api_token: str, is_
         _sync_in_progress.pop(chat_id, None)
 
 
+REPORT_CHUNK_LIMIT = 3900  # с запасом до лимита Telegram в 4096
+_GIFTS_CONTINUATION = "<b>Продолжение списка подарков</b>\n"
+_GIFT_NAME_LIMIT = 120
+
+
+def _gift_report_line(addr: str, gift: dict) -> str:
+    name_raw = (gift.get("name") or "").strip()
+    if name_raw:
+        if len(name_raw) > _GIFT_NAME_LIMIT:
+            name_raw = name_raw[: _GIFT_NAME_LIMIT - 1] + "…"
+        name = escape_html(name_raw)
+    else:
+        name = "без названия"
+    ton = _format_ton(_nano_to_ton(str(gift["nano"])))
+    return (
+        f"<a href=\"https://getgems.io/nft/{addr}\">"
+        f"{name}</a> — <b>{ton} TON</b> ({gift['count']} сд.)"
+    )
+
+
+def _build_gifts_report_messages(
+    wallet: str,
+    per_gift: dict,
+    total_nano: int,
+    unlinked_nano: int,
+    unlinked_count: int,
+    api_token: str,
+    linkage_reason: str | None = None,
+) -> list[str]:
+    """Разбить отчёт по подаркам на сообщения без повтора шапки.
+
+    Раньше порог считался по len(name)+60, а не по фактической длине
+    HTML-строки, и полный header повторялся в каждом сообщении — отчёт
+    уходил 11+ кусками с одинаковой шапкой. Теперь каждая часть считается
+    целиком, продолжение помечается короткой строкой, а причина остатка
+    непривязанных платежей показана явно.
+    """
+    gifts_nano = sum(g["nano"] for g in per_gift.values())
+    linked_count = sum(g["count"] for g in per_gift.values())
+    total_count = linked_count + unlinked_count
+    total_ton = _format_ton(_nano_to_ton(str(total_nano)))
+
+    summary_line = f"Всего платежей: {total_ton} TON · {total_count} плат."
+    note_lines: list[str] = []
+    if unlinked_count:
+        unlinked_ton = _format_ton(_nano_to_ton(str(unlinked_nano)))
+        share = (unlinked_nano / total_nano * 100) if total_nano > 0 else 0.0
+        summary_line += (
+            f" — не привязано {unlinked_count} плат. "
+            f"на {unlinked_ton} TON ({share:.0f}%)"
+        )
+        reason = linkage_reason
+        if reason is None:
+            if not api_token:
+                reason = "не задан MARKETAPP_API_KEY"
+            elif LINKAGE_BUSY["running"]:
+                reason = "фоновая привязка ещё идёт — история Marketapp догоняется"
+            else:
+                reason = (
+                    "Marketapp пока не отдал остальные записи истории; "
+                    "привязка продолжится при следующих запусках"
+                )
+        note_lines.append(f"<i>Не привязанные платежи: {escape_html(reason)}.</i>")
+
+    header_lines = [
+        f"<b>Доход по подаркам</b> ({wallet[:10]}...): "
+        f"{len(per_gift)} NFT / {_format_ton(_nano_to_ton(str(gifts_nano)))} TON",
+        summary_line,
+    ]
+    header_lines.extend(note_lines)
+    current = "\n".join(header_lines)
+    messages: list[str] = []
+
+    for addr, gift in sorted(per_gift.items(), key=lambda kv: kv[1]["nano"], reverse=True):
+        line = _gift_report_line(addr, gift)
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > REPORT_CHUNK_LIMIT and current:
+            messages.append(current)
+            current = _GIFTS_CONTINUATION + line
+        else:
+            current = candidate
+
+    if current:
+        messages.append(current)
+    return messages
+
+
 async def _run_gifts_report(bot, chat_id: int, wallet: str, api_token: str, is_owner: bool):
     # Сами наполняем базу при деплое-обнулении и привязываем платежи к NFT
     events = await _ensure_rent_data(bot, chat_id, wallet, api_token, is_owner)
@@ -543,38 +700,27 @@ async def _run_gifts_report(bot, chat_id: int, wallet: str, api_token: str, is_o
         )
         return
 
-    # Сумма по списку и общий доход — разные числа (непривязанные платежи в
-    # список не входят). Показываем оба явно, иначе заголовок «46 NFT / 41.53»
-    # не сходился с суммой строк списка.
-    summary_line = f"Всего платежей: {total_ton} TON · {len(events)} плат."
-    if unlinked_count:
-        summary_line += (
-            f" — не привязано {unlinked_count} плат. "
-            f"на {_format_ton(_nano_to_ton(str(unlinked_nano)))} TON"
-        )
-    header = (
-        f"<b>Доход по подаркам</b> ({wallet[:10]}...): "
-        f"{len(per_gift)} NFT / {_format_ton(_nano_to_ton(str(gifts_nano)))} TON\n"
-        f"{summary_line}\n"
-    )
-    lines = [header]
-    current_len = len(header)
-
-    for addr, gift in sorted(per_gift.items(), key=lambda kv: kv[1]["nano"], reverse=True):
-        ton = _format_ton(_nano_to_ton(str(gift["nano"])))
-        name = escape_html(gift["name"]) if gift["name"] else "без названия"
-        line = (
-            f"<a href=\"https://getgems.io/nft/{addr}\">"
-            f"{name}</a> — <b>{ton} TON</b> ({gift['count']} сд.)"
-        )
-        if current_len and current_len + len(name) + 60 > 3800:
-            await bot.send_message(chat_id, "\n".join(lines), parse_mode="HTML")
-            lines = [header]
-            current_len = len(header)
-        lines.append(line)
-        current_len += len(line) + 1
-
-    await bot.send_message(chat_id, "\n".join(lines), parse_mode="HTML")
+    linkage_reason = None
+    if unlinked_count and api_token:
+        if LINKAGE_BUSY["running"]:
+            linkage_reason = (
+                "фоновая привязка ещё идёт — история Marketapp догоняется"
+            )
+        elif await _linkage_covered(wallet):
+            linkage_reason = (
+                "Marketapp не отдал записи для остатка — это старые или "
+                "служебные платежи либо переводы без записи на платформе"
+            )
+        else:
+            linkage_reason = (
+                "история Marketapp ещё не дочитана до старых платежей; "
+                "привязка продолжится при следующих запусках"
+            )
+    for message in _build_gifts_report_messages(
+        wallet, per_gift, total_nano, unlinked_nano, unlinked_count,
+        api_token, linkage_reason=linkage_reason,
+    ):
+        await bot.send_message(chat_id, message, parse_mode="HTML")
 
 
 # --- /marketapptop: топ подарков по сумме и доходности ---
