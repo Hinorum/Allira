@@ -97,6 +97,50 @@ def test_strip_reasoning() -> None:
         strip_reasoning(with_final),
     )
 
+    with_post_marker = (
+        "Here's a thinking process:\n\n1. Analyze User Input: тема NFT\n"
+        "- Role/Persona: Lane\n\nПОСТ:\n"
+        "Тихий вечер в TON: аренда снова шепчет цифрами."
+    )
+    check(
+        strip_reasoning(with_post_marker)
+        == "Тихий вечер в TON: аренда снова шепчет цифрами.",
+        "текст после маркера ПОСТ: извлечён",
+        strip_reasoning(with_post_marker),
+    )
+
+    mixed_answer = (
+        "Here's a thinking process:\n\n"
+        "1. Analyze User Input:\n"
+        "- Role/Persona: \"Allira\"\n"
+        "- Channel Style Guidelines: sarcastic, 3-6 sentences\n"
+        "- Current Data: Friday, 25.12.2026 09:08 MSK\n"
+        "- Task Format: Mini-analysis\n"
+        "- Theme: Crypto & NFT connection\n\n"
+        "Биткоин топчется у $90k, а аренда NFT в TON разошлась бойче обычного.\n\n"
+        "DYOR, как обычно."
+    )
+    check(
+        strip_reasoning(mixed_answer)
+        == ("Биткоин топчется у $90k, а аренда NFT в TON разошлась бойче обычного.\n\n"
+            "DYOR, как обычно."),
+        "готовый русский пост после английских рассуждений извлечён",
+        strip_reasoning(mixed_answer),
+    )
+
+    mixed_ru = (
+        "Сначала разберу запрос и посмотрю цифры.\n\n"
+        "Нужно сохранить стиль Аллиры и взять данные из факт-листа.\n\n"
+        "Биткоин стоит на месте, а NFT TON оживает.\n\n"
+        "DYOR, как обычно."
+    )
+    check(
+        strip_reasoning(mixed_ru)
+        == "Биткоин стоит на месте, а NFT TON оживает.\n\nDYOR, как обычно.",
+        "готовый пост после русских рассуждений извлечён",
+        strip_reasoning(mixed_ru),
+    )
+
     normal = (
         "Биткоин топчется на месте, но TON не сдаётся.\n\n"
         "Аренда NFT снова в деле — DYOR, как обычно."
@@ -120,10 +164,12 @@ async def test_llm_response_never_returns_reasoning() -> None:
     ai.FALLBACK_MODELS = ["test/fallback-good"]
 
     calls: list[str] = []
+    payloads: list[dict] = []
 
     async def fake_call(payload, headers, timeout=25.0, on_queue=None,
                         deadline=None):
         calls.append(payload["model"])
+        payloads.append(payload)
         if payload["model"] == primary:
             return FakeResponse(content=None, reasoning=LEAKED)
         return FakeResponse(content="Готовый пост про TON.")
@@ -131,7 +177,8 @@ async def test_llm_response_never_returns_reasoning() -> None:
     ai._call_openrouter = fake_call
     try:
         answer = await ai.get_llm_response(
-            "уникальный запрос про пост", "системный промпт", primary, "test-key"
+            "уникальный запрос про пост", "системный промпт", primary, "test-key",
+            max_tokens=2000,
         )
     finally:
         ai._call_openrouter = original_call
@@ -144,6 +191,9 @@ async def test_llm_response_never_returns_reasoning() -> None:
           "пустой content с reasoning не подставляется, сработал фолбэк", answer)
     check(calls == [primary, "test/fallback-good"],
           "фолбэк вызван после reasoning-ответа", str(calls))
+    check(bool(payloads) and payloads[0].get("max_tokens") == 2000,
+          "лимит max_tokens доходит до OpenRouter",
+          str(payloads[0].get("max_tokens") if payloads else None))
 
     # Если все модели вернули только рассуждения — честная ошибка, не текст.
     ai.response_cache.clear()
@@ -200,8 +250,14 @@ async def test_autopost_rejects_reasoning() -> None:
         }
         bot = FakeBot()
 
+    facts = (
+        "Данные собраны 27.12.2026 09:00 UTC\n\n"
+        "Топ криптовалют по капитализации:\n"
+        "Bitcoin (BTC): $90,000.00 — 24ч +0.50%"
+    )
+
     async def fake_collect(context, post_type):
-        return "", []
+        return facts, ["CoinGecko"]
 
     async def fake_generate(topic, speaker, model, api_key):
         return LEAKED
@@ -241,18 +297,72 @@ async def test_autopost_rejects_reasoning() -> None:
           "reasoning не попал в публикацию", body[:120])
     check("Analyze User Input" not in body,
           "план рассуждения не попал в публикацию", body[:120])
+    check("Bitcoin" in body and "$90,000.00" in body,
+          "вместо reasoning ушёл пост из собранного факт-листа", body[:160])
+    check("Данные собраны" not in body,
+          "служебная строка факт-листа не попала в пост", body[:160])
     check(any(tag in body for tag in ("#CryptoNews", "#NFT")),
-          "вместо reasoning ушёл тематический фолбэк с тегами", body[:120])
+          "у поста-фолбэка остались тематические теги", body[:160])
+
+
+def test_fallback_post_digest() -> None:
+    print("4. Фолбэк-пост из факт-листа")
+    from tasks import autoposting
+
+    with_facts = autoposting.build_fallback_post(
+        "crypto",
+        "Данные собраны 27.12.2026 09:00 UTC\n\n"
+        "Bitcoin (BTC): $90,000.00 — 24ч +0.50%\n\n"
+        "Общая капитализация рынка: $3.10T",
+    )
+    check("Bitcoin" in with_facts and "$90,000.00" in with_facts,
+          "факт-лист использован в фолбэке", with_facts[:120])
+    check("Данные собраны" not in with_facts,
+          "служебный заголовок убран", with_facts[:120])
+    check(len(autoposting.build_fallback_post("mixed", "а" * 3000)) < 900,
+          "длинный факт-лист подрезан под caption")
+
+    without_facts = autoposting.build_fallback_post("nft", "")
+    check(bool(without_facts), "без данных остаётся тематическая заглушка",
+          without_facts)
+
+
+async def test_post_generation_budget() -> None:
+    print("5. Автопост просит запас токенов под reasoning")
+    import utils.ai_responses as ai
+
+    captured: dict = {}
+
+    async def fake_get(*args, **kwargs):
+        captured.update(kwargs)
+        return "Готовый пост."
+
+    original = ai.get_llm_response
+    ai.get_llm_response = fake_get
+    try:
+        await ai.generate_post_content("тема", "allira", "model", "key")
+    finally:
+        ai.get_llm_response = original
+
+    check(
+        captured.get("max_tokens") == ai.POST_MAX_TOKENS,
+        "generate_post_content передаёт увеличенный max_tokens",
+        str(captured.get("max_tokens")),
+    )
+    check(ai.POST_MAX_TOKENS > 1500,
+          "лимит автопоста выше стандартного", str(ai.POST_MAX_TOKENS))
 
 
 def test_post_prompts_require_ready_text() -> None:
-    print("4. Промпт канала требует готовый текст без рассуждений")
+    print("6. Промпт канала требует готовый текст без рассуждений")
     from prompts.loader import load_post_prompt
 
     for speaker in ("allira", "lane"):
         prompt = load_post_prompt(speaker)
         check("Не показывай рассуждения" in prompt,
               f"промпт {speaker} запрещает рассуждения")
+        check("ПОСТ:" in prompt,
+              f"промпт {speaker} требует маркер готового поста")
 
 
 async def main() -> int:
@@ -263,6 +373,8 @@ async def main() -> int:
     test_strip_reasoning()
     await test_llm_response_never_returns_reasoning()
     await test_autopost_rejects_reasoning()
+    test_fallback_post_digest()
+    await test_post_generation_budget()
     test_post_prompts_require_ready_text()
 
     print()

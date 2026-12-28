@@ -125,6 +125,40 @@ def get_fallback_nft_data() -> str:
     return random.choice(messages)
 
 
+def build_fallback_post(post_type: str, facts: str = "") -> str:
+    """Пост из факт-листа, если модель не смогла написать текст.
+
+    Раньше при любом сбое модели в канал уходила короткая общая заглушка
+    без единой цифры. Если живые данные собраны, лучше показать их — иначе
+    пост выглядит пустым. Заглушка остаётся только когда данных нет вовсе.
+    """
+    body = (facts or "").strip()
+    if body:
+        lines = body.splitlines()
+        if lines and lines[0].strip().lower().startswith("данные собраны"):
+            lines = lines[1:]
+        body = "\n".join(lines).strip()
+    if not body:
+        return (
+            get_fallback_nft_data() if post_type == "nft"
+            else get_fallback_crypto_data()
+        )
+
+    intro = {
+        "crypto": "Свежие цифры с рынка:",
+        "nft": "Что сейчас в NFT-секторе TON:",
+        "mixed": "Крипта и NFT TON в цифрах:",
+    }.get(post_type, "Свежие цифры с рынка:")
+    limit = 820
+    digest = body
+    if len(digest) > limit:
+        cut = digest[:limit]
+        if "\n" in cut:
+            cut = cut.rsplit("\n", 1)[0]
+        digest = cut.rstrip() + "…"
+    return f"{intro}\n\n{digest}"
+
+
 def build_topic(post_type: str, facts: str, sources: list[str]) -> str:
     """Собирает промпт: угол + тема + факт-лист + правила."""
     angle = POST_ANGLES[pick_angle()]
@@ -311,11 +345,15 @@ async def do_autoposting(context: ContextTypes.DEFAULT_TYPE):
             or is_service_error(post_content)
             or looks_like_reasoning(post_content)
         ):
-            logger.warning("Модель не дала текст поста — беру заглушку по теме")
-            post_content = (
-                get_fallback_nft_data() if post_type == "nft"
-                else get_fallback_crypto_data()
-            )
+            if facts.strip():
+                logger.warning(
+                    "Модель не дала текст поста — собираю пост из факт-листа"
+                )
+            else:
+                logger.warning(
+                    "Модель не дала текст поста — беру заглушку по теме"
+                )
+            post_content = build_fallback_post(post_type, facts)
 
         final_caption = build_caption(post_content, post_type)
 

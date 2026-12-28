@@ -91,9 +91,27 @@ _FINAL_ANSWER_RE = re.compile(
     r"(?im)^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*(?:"
     r"final answer|final response|final post|"
     r"итоговый ответ|финальный ответ|финальный вариант|"
-    r"готовый пост|итоговый пост|финальный текст"
+    r"готовый пост|итоговый пост|финальный текст|"
+    r"текст поста|пост"
     r")\s*:\s*(?:\*\*|__)?\s*"
 )
+
+# Признаки служебного планирования в смешанном ответе (рассуждение + пост).
+# Используются только когда рассуждения уже найдены, чтобы не резать обычный
+# текст пользователя.
+_PLANNING_HINT_RE = re.compile(
+    r"(?i)(?:thinking process|thought process|analyze (?:the )?(?:user|request|prompt)|"
+    r"role\s*/\s*persona|channel style|style guidelines|task format|"
+    r"current data|user input|system prompt|the user wants|we need to|"
+    r"i need to|let me think|let'?s think|final answer|constraints|"
+    r"целевая аудитория|промпт|персона|стиль (?:для )?канала|"
+    r"требования к формату|анализ запроса|нужно написать|нужно создать|"
+    r"пост должен|формат поста|правила работы с данными|"
+    r"источники данных|блок данных|сначала разберу|давайте разберём)"
+)
+
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+_SEPARATOR_RE = re.compile(r"^[-—–*_=~]{3,}$")
 
 # Эвристика по префиксам остаётся только как страховка для моделей, которые
 # пишут рассуждения прямо в content. Порог — только явные служебные обороты.
@@ -188,13 +206,42 @@ def looks_like_reasoning(text: str) -> bool:
     return len(_REASONING_META_RE.findall(clean)) >= 2
 
 
+def _extract_trailing_answer(text: str) -> str:
+    """Достаёт готовый русский ответ в конце смешанного текста.
+
+    Модели пишут «Here's a thinking process: ...» и следом, без служебного
+    заголовка, сам пост. Рассуждения обычно идут на английском или содержат
+    мета-слова промпта, а готовый пост — на русском. Собираем с конца
+    подряд идущие абзацы, пока не встретим рассуждение/план.
+    """
+    blocks = [
+        p.strip()
+        for p in re.split(r'\n\s*\n', text)
+        if p.strip() and not _SEPARATOR_RE.match(p.strip())
+    ]
+    tail: list[str] = []
+    for para in reversed(blocks):
+        if _looks_like_reasoning_paragraph(para) or _PLANNING_HINT_RE.search(para):
+            break
+        # Готовый пост этого бота — на русском. Английские абзацы без
+        # кириллицы почти наверняка часть рассуждений.
+        if not _CYRILLIC_RE.search(para):
+            break
+        tail.append(para)
+    if not tail:
+        return ""
+    candidate = "\n\n".join(reversed(tail)).strip()
+    if len(candidate) < 20 or looks_like_reasoning(candidate):
+        return ""
+    return candidate
+
+
 def strip_reasoning(text: str) -> str:
     """Убирает рассуждения, попавшие в content.
 
     Возвращает пустую строку, если осмысленного ответа не осталось: это
     сигнал попробовать другую модель, а не показывать внутренний монолог.
-    Раньше в таком случае возвращался исходный текст — и «Here's a thinking
-    process: ...» уходил в чат и канал вместо поста.
+    Если рассуждения идут перед готовым ответом, ответ извлекается.
     """
     if not text:
         return text
@@ -202,20 +249,26 @@ def strip_reasoning(text: str) -> str:
     result = _THINK_BLOCK_RE.sub("", text)
 
     # Если модель явно обозначила готовый ответ после рассуждений, берём
-    # только его.
-    final_match = _FINAL_ANSWER_RE.search(result)
-    if final_match:
-        result = result[final_match.end():]
+    # только его (последний маркер — самый близкий к финальному тексту).
+    final_matches = list(_FINAL_ANSWER_RE.finditer(result))
+    if final_matches:
+        result = result[final_matches[-1].end():]
 
     trimmed = result.strip()
     if not trimmed:
         return ""
-    if _REASONING_START_RE.search(trimmed) or _REASONING_STEP_RE.search(trimmed):
-        # Рассуждения без обозначенного финала: нельзя угадать, где кончается
-        # план и начинается ответ, поэтому отклоняем текст целиком.
-        return ""
-    if len(_REASONING_META_RE.findall(trimmed)) >= 2:
-        return ""
+
+    has_reasoning = bool(
+        _REASONING_START_RE.search(trimmed)
+        or _REASONING_STEP_RE.search(trimmed)
+        or len(_REASONING_META_RE.findall(trimmed)) >= 2
+    )
+    if has_reasoning:
+        # Смешанный ответ: после рассуждений может идти готовый пост без
+        # служебного заголовка. Берём только хвост-ответ, иначе отклоняем.
+        trimmed = _extract_trailing_answer(trimmed)
+        if not trimmed:
+            return ""
 
     # Разбираем по абзацам: рассуждение почти всегда отдельным блоком,
     # а ответ — финальным. Резать по строкам опасно, это портило текст по середине.
@@ -426,12 +479,14 @@ async def get_llm_response(
     images: list[str] | None = None,
     on_queue=None,
     json_mode: bool = False,
+    max_tokens: int = 1500,
 ) -> str:
     # Разделитель вынесен в переменную: обратный слэш внутри f-string запрещён
     # на Python 3.11, а на Render зафиксирован именно 3.11.11.
-    # json_mode — часть ключа: ответ в JSON-режиме нельзя отдать как текст.
+    # json_mode и max_tokens — часть ключа: ответ с другим лимитом нельзя
+    # отдать из кэша.
     cache_key = (
-        f"{model}:{'json' if json_mode else 'text'}:"
+        f"{model}:{'json' if json_mode else 'text'}:{max_tokens}:"
         f"{uuid.uuid5(uuid.NAMESPACE_DNS, _cache_source(user_prompt, system_prompt))}"
     )
 
@@ -492,7 +547,7 @@ async def get_llm_response(
         # Только temperature: top_p перекрывается с ним, а frequency_penalty
         # 0.5 у части моделей калечит текст и давит разнообразие формулировок.
         "temperature": 0.8,
-        "max_tokens": 1500
+        "max_tokens": max_tokens
     }
     if json_mode:
         # Разбор структурированных данных (список операций из свободного
@@ -721,7 +776,16 @@ def decide_speaker(text: str) -> str:
     # ответов (модель + промпт) из-за смены персонажа промахивался вхолостую.
     return "allira"
 
+POST_MAX_TOKENS = 3000
+
+
 async def generate_post_content(topic: str, speaker: str, model: str, api_key: str) -> str:
     # Один источник персонажа на чат и канал: раньше пост нёс собственную
     # копию описания Аллиры/Лэйн и расходился с диалогом.
-    return await get_llm_response(topic, load_post_prompt(speaker), model, api_key)
+    # Лимит выше, чем у чата: reasoning-модель сначала тратит токены на
+    # размышления, и при 1500 у неё не оставалось места на сам пост —
+    # автопостинг уходил в статичную заглушку.
+    return await get_llm_response(
+        topic, load_post_prompt(speaker), model, api_key,
+        max_tokens=POST_MAX_TOKENS,
+    )
