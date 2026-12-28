@@ -147,6 +147,20 @@ def test_strip_reasoning() -> None:
     )
     check(strip_reasoning(normal) == normal, "обычный пост не тронут")
 
+    numbered_post = (
+        "ПОСТ:\n\n"
+        "1. Биткоин держит оборону у $90k.\n"
+        "2. Аренда NFT в TON разошлась бойче обычного.\n\n"
+        "Красиво же?"
+    )
+    check(
+        "Биткоин держит оборону" in strip_reasoning(numbered_post),
+        "пост с нумерованным мини-разбором сохранён",
+        strip_reasoning(numbered_post),
+    )
+    check(not looks_like_reasoning(strip_reasoning(numbered_post)),
+          "один-два пункта мини-разбора — не рассуждения")
+
     with_code = "Вот пример:\n```python\nprint(1)\n```\nГотово."
     check(strip_reasoning(with_code) == with_code, "блок кода в ответе сохранён")
 
@@ -298,29 +312,56 @@ async def test_autopost_rejects_reasoning() -> None:
     check("Analyze User Input" not in body,
           "план рассуждения не попал в публикацию", body[:120])
     check("Bitcoin" in body and "$90,000.00" in body,
-          "вместо reasoning ушёл пост из собранного факт-листа", body[:160])
+          "вместо reasoning ушёл пост с живыми цифрами", body[:160])
     check("Данные собраны" not in body,
           "служебная строка факт-листа не попала в пост", body[:160])
+    check("Топ криптовалют по капитализации" not in body,
+          "сырой заголовок факт-листа не попал в пост", body[:160])
+    persona_markers = (
+        "рынок", "бункер", "болот", "хомяк", "упряжк", "буратино",
+        "тишин", "сеть", "мерцают", "узор", "...",
+    )
+    check(any(marker in body.lower() for marker in persona_markers),
+          "аварийный пост написан голосом персонажа", body[:160])
     check(any(tag in body for tag in ("#CryptoNews", "#NFT")),
           "у поста-фолбэка остались тематические теги", body[:160])
 
 
 def test_fallback_post_digest() -> None:
-    print("4. Фолбэк-пост из факт-листа")
+    print("4. Запасной пост в голосе персонажа")
     from tasks import autoposting
 
-    with_facts = autoposting.build_fallback_post(
-        "crypto",
+    facts = (
         "Данные собраны 27.12.2026 09:00 UTC\n\n"
-        "Bitcoin (BTC): $90,000.00 — 24ч +0.50%\n\n"
-        "Общая капитализация рынка: $3.10T",
+        "Топ криптовалют по капитализации:\n"
+        "Bitcoin (BTC): $90,000.00 — 24ч +0.50%\n"
+        "Ethereum (ETH): $3,000.00 — 24ч +1.00%\n\n"
+        "Общая капитализация рынка: $3.10T"
     )
-    check("Bitcoin" in with_facts and "$90,000.00" in with_facts,
-          "факт-лист использован в фолбэке", with_facts[:120])
-    check("Данные собраны" not in with_facts,
-          "служебный заголовок убран", with_facts[:120])
-    check(len(autoposting.build_fallback_post("mixed", "а" * 3000)) < 900,
-          "длинный факт-лист подрезан под caption")
+    allira_post = autoposting.build_fallback_post("crypto", facts, "allira")
+    lane_post = autoposting.build_fallback_post("crypto", facts, "lane")
+    check(bool(allira_post) and bool(lane_post),
+          "оба персонажа получили аварийный пост")
+    check("Bitcoin" in allira_post and "$90,000.00" in allira_post,
+          "главные цифры использованы в фолбэке", allira_post[:160])
+    check("Данные собраны" not in allira_post,
+          "служебный заголовок убран", allira_post[:160])
+    check("Топ криптовалют по капитализации" not in allira_post,
+          "сырой заголовок блока не попал в пост", allira_post[:160])
+    allira_markers = ("рынок", "бункер", "буратино", "цифры")
+    check(any(word in allira_post.lower() for word in allira_markers),
+          "фолбэк Аллиры звучит её голосом", allira_post[:160])
+    check("..." in lane_post,
+          "фолбэк Лэйн звучит её голосом", lane_post[:160])
+
+    for post_type in ("crypto", "nft", "mixed"):
+        long_post = autoposting.build_fallback_post(
+            post_type,
+            facts + "\n\n" + "Длинная строка с цифрой 1 " * 300,
+            "allira",
+        )
+        check(len(long_post) < 900,
+              f"фолбэк {post_type} укладывается в caption", str(len(long_post)))
 
     without_facts = autoposting.build_fallback_post("nft", "")
     check(bool(without_facts), "без данных остаётся тематическая заглушка",
@@ -328,7 +369,7 @@ def test_fallback_post_digest() -> None:
 
 
 async def test_post_generation_budget() -> None:
-    print("5. Автопост просит запас токенов под reasoning")
+    print("5. Автопост просит запас токенов и времени под reasoning")
     import utils.ai_responses as ai
 
     captured: dict = {}
@@ -351,10 +392,66 @@ async def test_post_generation_budget() -> None:
     )
     check(ai.POST_MAX_TOKENS > 1500,
           "лимит автопоста выше стандартного", str(ai.POST_MAX_TOKENS))
+    check(
+        captured.get("total_budget") == ai.POST_TOTAL_BUDGET
+        and captured.get("primary_timeout") == ai.POST_PRIMARY_TIMEOUT
+        and captured.get("fallback_timeout") == ai.POST_FALLBACK_TIMEOUT,
+        "generate_post_content передаёт бюджет и таймауты автопоста",
+        str({k: captured.get(k) for k in (
+            "total_budget", "primary_timeout", "fallback_timeout"
+        )}),
+    )
+    check(
+        ai.POST_TOTAL_BUDGET > ai.LLM_TOTAL_BUDGET
+        and ai.POST_PRIMARY_TIMEOUT > ai.LLM_PRIMARY_TIMEOUT
+        and ai.POST_FALLBACK_TIMEOUT > ai.LLM_FALLBACK_TIMEOUT,
+        "бюджет автопоста больше чатового",
+    )
+
+
+async def test_rate_limit_falls_back_and_custom_timeouts() -> None:
+    print("6. 429 у основной модели не обрывает цепочку, таймауты доходят")
+    import utils.ai_responses as ai
+
+    primary = "test/primary-429"
+    original_call = ai._call_openrouter
+    original_fallback = ai.FALLBACK_MODELS
+    ai.FALLBACK_MODELS = ["test/fallback-good"]
+    ai.response_cache.clear()
+    ai._model_failures.clear()
+    ai._model_last_failure.clear()
+
+    timeouts: list[float] = []
+
+    async def fake_call(payload, headers, timeout=25.0, on_queue=None,
+                        deadline=None):
+        timeouts.append(timeout)
+        if payload["model"] == primary:
+            return FakeResponse(status_code=429)
+        return FakeResponse(content="Готовый пост после 429.")
+
+    ai._call_openrouter = fake_call
+    try:
+        answer = await ai.get_llm_response(
+            "уникальный запрос про 429", "системный промпт", primary,
+            "test-key", total_budget=30.0, primary_timeout=10.0,
+            fallback_timeout=7.0,
+        )
+    finally:
+        ai._call_openrouter = original_call
+        ai.FALLBACK_MODELS = original_fallback
+        ai.response_cache.clear()
+        ai._model_failures.clear()
+        ai._model_last_failure.clear()
+
+    check(answer == "Готовый пост после 429.",
+          "после 429 основной модели сработал фолбэк", answer)
+    check(timeouts == [10.0, 7.0],
+          "кастомные таймауты автопоста дошли до вызовов", str(timeouts))
 
 
 def test_post_prompts_require_ready_text() -> None:
-    print("6. Промпт канала требует готовый текст без рассуждений")
+    print("7. Промпт канала требует голос персонажа и готовый текст")
     from prompts.loader import load_post_prompt
 
     for speaker in ("allira", "lane"):
@@ -363,6 +460,10 @@ def test_post_prompts_require_ready_text() -> None:
               f"промпт {speaker} запрещает рассуждения")
         check("ПОСТ:" in prompt,
               f"промпт {speaker} требует маркер готового поста")
+        check("авторский нейрокриптоблог" in prompt,
+              f"промпт {speaker} требует голос автора, а не сводку")
+        check("Не переписывай заголовки" in prompt,
+              f"промпт {speaker} запрещает сырую выгрузку фактов")
 
 
 async def main() -> int:
@@ -375,6 +476,7 @@ async def main() -> int:
     await test_autopost_rejects_reasoning()
     test_fallback_post_digest()
     await test_post_generation_budget()
+    await test_rate_limit_falls_back_and_custom_timeouts()
     test_post_prompts_require_ready_text()
 
     print()

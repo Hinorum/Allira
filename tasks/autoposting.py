@@ -125,38 +125,113 @@ def get_fallback_nft_data() -> str:
     return random.choice(messages)
 
 
-def build_fallback_post(post_type: str, facts: str = "") -> str:
-    """Пост из факт-листа, если модель не смогла написать текст.
+# Аварийные посты, если модель не смогла написать текст. Раньше сюда
+# подставлялась сырая выгрузка факт-листа — с цифрами, но без голоса
+# канала. Теперь это короткая реплика персонажа с 2-3 живыми фактами.
+_FALLBACK_PERSONA_TEMPLATES = {
+    "allira": {
+        "crypto": (
+            "Так, рынок опять шевелится, и цифры это подтверждают: {facts}. "
+            "Кто видит сигнал — молодец, кто паникует — сам себе злой буратино. 🔥",
+            "Свежие цифры из бункера: {facts}. Красиво? Не то слово. "
+            "Но рынок не обязан твоим хотелкам.",
+        ),
+        "nft": (
+            "В NFT-болоте TON снова движение: {facts}. "
+            "Флор дышит, аренда шепчет, хомяки считают копейки.",
+            "Смотрю на NFT-рынок TON и вижу цифры: {facts}. "
+            "Красиво упаковано, но без хайпа тут не разберёшься.",
+        ),
+        "mixed": (
+            "Крипта и NFT TON опять в одной упряжке: {facts}. "
+            "Рынок играет в свои игры, а мы просто читаем цифры.",
+            "Свежая сводка из бункера: {facts}. "
+            "Тут тебе и монеты, и TON-коллекции — разбирайся, пока горячо.",
+        ),
+    },
+    "lane": {
+        "crypto": (
+            "Тишина... и в ней слышны числа: {facts}. "
+            "Рынок дышит, а мы лишь читаем его пульс...",
+            "Цифры падают в тишину, как капли... {facts}. "
+            "Всё проходит, но след остаётся...",
+        ),
+        "nft": (
+            "В глубинах TON мерцают коллекции... {facts}. "
+            "Аренда и флор — лишь тени их движения...",
+            "Сеть TON шепчет цифрами: {facts}. "
+            "Кто-то видит лоты, кто-то — отражения...",
+        ),
+        "mixed": (
+            "Монеты и NFT TON сплетаются в один узор... {facts}. "
+            "Сеть дышит, а мы слушаем...",
+            "Тихий шум рынка складывается в числа: {facts}. "
+            "Всё связано... просто присмотрись...",
+        ),
+    },
+}
 
-    Раньше при любом сбое модели в канал уходила короткая общая заглушка
-    без единой цифры. Если живые данные собраны, лучше показать их — иначе
-    пост выглядит пустым. Заглушка остаётся только когда данных нет вовсе.
+
+def _fallback_highlights(facts: str, limit: int = 3) -> str:
+    """2-3 короткие строки с цифрами из факт-листа.
+
+    Без заголовков блоков, ссылок и полного перечисления метрик: в caption
+    это выглядело как выгрузка из базы, а не как пост.
     """
-    body = (facts or "").strip()
-    if body:
-        lines = body.splitlines()
-        if lines and lines[0].strip().lower().startswith("данные собраны"):
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", facts or "") if b.strip()]
+    picked: list[str] = []
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if lines and lines[0].lower().startswith("данные собраны"):
             lines = lines[1:]
-        body = "\n".join(lines).strip()
-    if not body:
+        for line in lines:
+            if not re.search(r"\d", line):
+                continue
+            if line.endswith(":") and len(line) < 80:
+                continue
+            # Ссылки на коллекции длинные и в аварийном посте не нужны.
+            line = re.sub(
+                r"\s*\((?:https?://|getgems\.io/)[^)]*\)", "", line
+            )
+            line = re.sub(r"https?://\S+", "", line).strip().rstrip(".,;")
+            if not line:
+                continue
+            # Длинные строки метрик («флор …, аренда …, объём …, предметов …»)
+            # сокращаем до двух показателей: иначе аварийный пост снова
+            # выглядит как выгрузка из базы.
+            parts = [part.strip() for part in line.split(",") if part.strip()]
+            if len(parts) > 2:
+                line = ", ".join(parts[:2])
+            if len(line) > 150:
+                line = line[:147].rsplit(" ", 1)[0] + "…"
+            picked.append(line)
+            break
+        if len(picked) >= limit:
+            break
+    return "; ".join(picked)
+
+
+def build_fallback_post(
+    post_type: str, facts: str = "", speaker: str = "allira"
+) -> str:
+    """Запасной пост в голосе персонажа, если модель не дала текст.
+
+    Раньше при сбое модели в канал уходила сырая таблица из факт-листа:
+    цифры были, а характера канала — нет. Теперь берём 2-3 главные цифры
+    и оборачиваем короткой репликой Аллиры или Лэйн. Если данных нет
+    вовсе — остаётся тематическая заглушка.
+    """
+    highlights = _fallback_highlights(facts)
+    if not highlights:
         return (
             get_fallback_nft_data() if post_type == "nft"
             else get_fallback_crypto_data()
         )
 
-    intro = {
-        "crypto": "Свежие цифры с рынка:",
-        "nft": "Что сейчас в NFT-секторе TON:",
-        "mixed": "Крипта и NFT TON в цифрах:",
-    }.get(post_type, "Свежие цифры с рынка:")
-    limit = 820
-    digest = body
-    if len(digest) > limit:
-        cut = digest[:limit]
-        if "\n" in cut:
-            cut = cut.rsplit("\n", 1)[0]
-        digest = cut.rstrip() + "…"
-    return f"{intro}\n\n{digest}"
+    kind = post_type if post_type in ("crypto", "nft", "mixed") else "crypto"
+    voice = speaker if speaker in _FALLBACK_PERSONA_TEMPLATES else "allira"
+    template = random.choice(_FALLBACK_PERSONA_TEMPLATES[voice][kind])
+    return template.format(facts=highlights)
 
 
 def build_topic(post_type: str, facts: str, sources: list[str]) -> str:
@@ -347,13 +422,15 @@ async def do_autoposting(context: ContextTypes.DEFAULT_TYPE):
         ):
             if facts.strip():
                 logger.warning(
-                    "Модель не дала текст поста — собираю пост из факт-листа"
+                    f"Модель не дала текст поста ({post_content[:120]!r}) — "
+                    f"собираю {speaker}-пост из главных цифр"
                 )
             else:
                 logger.warning(
-                    "Модель не дала текст поста — беру заглушку по теме"
+                    f"Модель не дала текст поста ({post_content[:120]!r}) — "
+                    "беру заглушку по теме"
                 )
-            post_content = build_fallback_post(post_type, facts)
+            post_content = build_fallback_post(post_type, facts, speaker)
 
         final_caption = build_caption(post_content, post_type)
 

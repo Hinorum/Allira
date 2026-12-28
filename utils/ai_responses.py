@@ -194,6 +194,15 @@ def _looks_like_reasoning_paragraph(para: str) -> bool:
     return meta_hits >= 2 or bool(_REASONING_META_RE.match(lines[0]))
 
 
+def _has_reasoning_steps(text: str) -> bool:
+    """Нумерованный план из нескольких шагов — признак рассуждений.
+
+    Одного пункта мало: живой пост с мини-разбором тоже может начинаться
+    с «1. ...». Раньше любая такая строка отклоняла готовый текст.
+    """
+    return len(_REASONING_STEP_RE.findall(text)) >= 2
+
+
 def looks_like_reasoning(text: str) -> bool:
     """True, если текст — рассуждения или служебный разбор задания."""
     if not text or not text.strip():
@@ -201,7 +210,7 @@ def looks_like_reasoning(text: str) -> bool:
     clean = _THINK_BLOCK_RE.sub("", text).strip()
     if not clean:
         return True
-    if _REASONING_START_RE.search(clean) or _REASONING_STEP_RE.search(clean):
+    if _REASONING_START_RE.search(clean) or _has_reasoning_steps(clean):
         return True
     return len(_REASONING_META_RE.findall(clean)) >= 2
 
@@ -260,7 +269,7 @@ def strip_reasoning(text: str) -> str:
 
     has_reasoning = bool(
         _REASONING_START_RE.search(trimmed)
-        or _REASONING_STEP_RE.search(trimmed)
+        or _has_reasoning_steps(trimmed)
         or len(_REASONING_META_RE.findall(trimmed)) >= 2
     )
     if has_reasoning:
@@ -480,11 +489,14 @@ async def get_llm_response(
     on_queue=None,
     json_mode: bool = False,
     max_tokens: int = 1500,
+    total_budget: float | None = None,
+    primary_timeout: float | None = None,
+    fallback_timeout: float | None = None,
 ) -> str:
     # Разделитель вынесен в переменную: обратный слэш внутри f-string запрещён
     # на Python 3.11, а на Render зафиксирован именно 3.11.11.
     # json_mode и max_tokens — часть ключа: ответ с другим лимитом нельзя
-    # отдать из кэша.
+    # отдать из кэша. Таймауты на ключ не влияют: они не меняют текст ответа.
     cache_key = (
         f"{model}:{'json' if json_mode else 'text'}:{max_tokens}:"
         f"{uuid.uuid5(uuid.NAMESPACE_DNS, _cache_source(user_prompt, system_prompt))}"
@@ -497,10 +509,21 @@ async def get_llm_response(
         logger.debug("Использован кэшированный ответ")
         return response_cache[cache_key]
 
+    # Бюджет и таймауты можно переопределить под конкретную задачу:
+    # чат не должен ждать дольше минуты, а автопост может позволить
+    # reasoning-модели дописать ответ.
+    total_budget = LLM_TOTAL_BUDGET if total_budget is None else total_budget
+    primary_timeout = (
+        LLM_PRIMARY_TIMEOUT if primary_timeout is None else primary_timeout
+    )
+    fallback_timeout = (
+        LLM_FALLBACK_TIMEOUT if fallback_timeout is None else fallback_timeout
+    )
+
     # Дедлайн на весь ответ, включая ожидание в очереди: пользователь не
     # должен смотреть на «печатает…» дольше минуты, даже если модели
     # отвечают ошибками одна за другой.
-    deadline = time.monotonic() + LLM_TOTAL_BUDGET
+    deadline = time.monotonic() + total_budget
 
     def _remaining() -> float:
         return deadline - time.monotonic()
@@ -611,7 +634,7 @@ async def get_llm_response(
             payload["model"] = m
             try:
                 resp = await _call_openrouter(
-                    payload, headers, timeout=LLM_FALLBACK_TIMEOUT,
+                    payload, headers, timeout=fallback_timeout,
                     on_queue=on_queue, deadline=deadline,
                 )
                 if resp.status_code == 200:
@@ -624,6 +647,10 @@ async def get_llm_response(
                     # circuit breaker никогда не увидит такие отказы.
                     logger.warning(f"Модель {m} вернула пустой content")
                     _record_failure(m)
+                elif resp.status_code == 429:
+                    # Лимит может быть на конкретную модель/провайдера:
+                    # следующая модель в цепочке способна ответить сразу.
+                    logger.warning(f"Модель {m} вернула 429 — пробуем следующую")
                 else:
                     logger.warning(f"Модель {m} вернула {resp.status_code}")
                     _record_failure(m)
@@ -654,7 +681,7 @@ async def get_llm_response(
 
         try:
             resp = await _call_openrouter(
-                payload, headers, timeout=LLM_PRIMARY_TIMEOUT,
+                payload, headers, timeout=primary_timeout,
                 on_queue=on_queue, deadline=deadline,
             )
         except httpx.TransportError:
@@ -670,7 +697,14 @@ async def get_llm_response(
                     else (None, _no_result_error()))
 
         if resp.status_code == 429:
-            logger.warning("Превышен лимит API")
+            # Раньше 429 основной модели сразу отдавал ошибку пользователю,
+            # даже если другие модели в цепочке были доступны. Теперь
+            # пробуем фолбэки, а ERR_RATE_LIMITED оставляем на случай,
+            # когда лимит упёрся во все модели.
+            logger.warning("Превышен лимит API — пробуем фолбэки")
+            result = await _try_models(model, imgs)
+            if result:
+                return result, None
             return None, ERR_RATE_LIMITED
 
         if resp.status_code != 200:
@@ -777,6 +811,13 @@ def decide_speaker(text: str) -> str:
     return "allira"
 
 POST_MAX_TOKENS = 3000
+# Автопостинг не держит пользователя в ожидании: reasoning-модель может
+# потратить время на размышления и только потом написать пост. Бюджет
+# чата (60 с, primary 25 с) обрезал такие ответы, и в канал уходил
+# сухой факт-лист вместо текста.
+POST_TOTAL_BUDGET = 210.0
+POST_PRIMARY_TIMEOUT = 90.0
+POST_FALLBACK_TIMEOUT = 60.0
 
 
 async def generate_post_content(topic: str, speaker: str, model: str, api_key: str) -> str:
@@ -788,4 +829,7 @@ async def generate_post_content(topic: str, speaker: str, model: str, api_key: s
     return await get_llm_response(
         topic, load_post_prompt(speaker), model, api_key,
         max_tokens=POST_MAX_TOKENS,
+        total_budget=POST_TOTAL_BUDGET,
+        primary_timeout=POST_PRIMARY_TIMEOUT,
+        fallback_timeout=POST_FALLBACK_TIMEOUT,
     )
